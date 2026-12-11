@@ -1,11 +1,12 @@
 # AI Skill 仓库
 
-面向 AI 项目开发、知识库 RAG、视频内容分析与医疗行业 FDE 的可复用 Skills。仓库统一命名为 `AI-Skills`，包含以下四个独立 Skill，以及一个 Excel 办公插件。
+面向 AI 项目开发、知识库 RAG、视频内容分析、医疗行业 FDE 与模型评测的可复用 Skills。仓库统一命名为 `AI-Skills`，包含以下五个独立 Skill，以及一个 Excel 办公插件。
 
 | Skill | 用途 |
 | --- | --- |
 | [ai-healthcare-fde-skill](ai-healthcare-fde-skill/SKILL.md) | 原有医疗 AI FDE 项目设计与治理 |
 | [ai-project-engineering](ai-project-engineering/SKILL.md) | Vibe Coding 项目记忆、需求核对、模块边界和行为验收，减少无依据的推断与错误修改 |
+| [benchmark-method-design](benchmark-method-design/SKILL.md) | 将真实问题转成 Benchmark 评测题，设计证据、参考答案和评分规则 |
 | [rag-knowledge-chunking](rag-knowledge-chunking/SKILL.md) | 清洗与结构切割，保留标题上下文、表格关系和来源范围 |
 | [video-content-analysis](video-content-analysis/SKILL.md) | 解析短视频分享链接，交叉核对内容，生成拆解与落地方案 |
 
@@ -19,6 +20,7 @@
 
 ```text
 使用 $ai-project-engineering 帮我开发或修复这个项目，先核对实际入口、需求和模块边界。
+使用 $benchmark-method-design 将这个真实问题转成面向上线产品的评测题，附评分人用的参考答案和评分规则。
 使用 $rag-knowledge-chunking 切割这份 Markdown，输出片段和来源完整性报告。
 使用 $video-content-analysis 分析这个视频链接，区分视频主张、外部证据和推断。
 ```
@@ -40,7 +42,7 @@ RAG 脚本接受经核对的 Markdown 或结构块 JSON，不自带 PDF/OCR、Em
 
 ## 许可与来源
 
-本次新增的三个 Skill 各自使用目录内的 MIT LICENSE，允许复制、修改和再分发；原医疗 FDE Skill 的许可状态保持不变。视频方法文档保留来源说明和实现边界，原视频、转录原文、私人资料、账号凭据与业务数据不包含在仓库中。第三方素材的权利归各自权利人所有。
+`ai-project-engineering`、`rag-knowledge-chunking` 和 `video-content-analysis` 各自使用目录内的 MIT LICENSE，允许复制、修改和再分发；原医疗 FDE Skill 的许可状态保持不变。视频方法文档保留来源说明和实现边界，原视频、转录原文、私人资料、账号凭据与业务数据不包含在仓库中。第三方素材的权利归各自权利人所有。
 
 ---
 
