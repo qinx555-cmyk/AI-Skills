@@ -1,12 +1,13 @@
 # AI Skill 仓库
 
-面向 AI 项目开发、知识库 RAG、视频内容分析、医疗行业 FDE 与模型评测的可复用 Skills。仓库统一命名为 `AI-Skills`，包含以下五个独立 Skill，以及一个 Excel 办公插件。
+面向 AI 项目开发、知识库 RAG、视频内容分析、医疗行业 FDE 与模型评测的可复用 Skills。仓库统一命名为 `AI-Skills`，包含以下六个独立 Skill，以及一个 Excel 办公插件。
 
 | Skill | 用途 |
 | --- | --- |
 | [ai-healthcare-fde-skill](ai-healthcare-fde-skill/SKILL.md) | 原有医疗 AI FDE 项目设计与治理 |
 | [ai-project-engineering](ai-project-engineering/SKILL.md) | Vibe Coding 项目记忆、需求核对、模块边界和行为验收，减少无依据的推断与错误修改 |
-| [benchmark-method-design](benchmark-method-design/SKILL.md) | 将真实问题转成 Benchmark 评测题，设计证据、参考答案和评分规则 |
+| [benchmark-method-design](benchmark-method-design/SKILL.md) | 从真实问题出题，核验参考答案、证据版本与数值计算 |
+| [ls-research-rubric](ls-research-rubric/SKILL.md) | 根据定稿制作和核查 1211 评分表，检验权重、风险触发和封顶结果 |
 | [rag-knowledge-chunking](rag-knowledge-chunking/SKILL.md) | 清洗与结构切割，保留标题上下文、表格关系和来源范围 |
 | [video-content-analysis](video-content-analysis/SKILL.md) | 解析短视频分享链接，交叉核对内容，生成拆解与落地方案 |
 
@@ -20,14 +21,30 @@
 
 ```text
 使用 $ai-project-engineering 帮我开发或修复这个项目，先核对实际入口、需求和模块边界。
-使用 $benchmark-method-design 将这个真实问题转成面向上线产品的评测题，附评分人用的参考答案和评分规则。
+使用 $benchmark-method-design 将这个真实问题转成评测题，给出经过核验的标准答案和依据。
+使用 $ls-research-rubric 根据已经定稿的题目和答案，生成评分表并验证风险判据。
 使用 $rag-knowledge-chunking 切割这份 Markdown，输出片段和来源完整性报告。
 使用 $video-content-analysis 分析这个视频链接，区分视频主张、外部证据和推断。
 ```
 
+## Benchmark 评测
+
+出题与评分可分别使用。需要完整流程时，先核实题面、标准答案和证据，再用定稿制定评分规则。评分目录内置 [1211 模板](ls-research-rubric/references/template-1211.md)。每行只要 I 列有风险类型，E 列就须写明[普通失分条件、风险触发条件和非触发例外](ls-research-rubric/references/risk-1211.md)。
+
+在仓库根目录用 Python 3.10+ 运行以下检查。
+
+```bash
+python3 -m pip install openpyxl
+python3 -B -m unittest discover -s tests -p 'check_*.py'
+python3 -B tests/bench_loop_checks.py
+python3 -B tests/check_boundary_cases.py
+```
+
+这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-platform` 表示指定来源，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。
+
 ## 独立脚本
 
-Python 3.10+，脚本只使用标准库。视频内容读取需要 Agent 的浏览器和网页搜索能力，链接脚本本身只解析跳转和候选 ID，不下载视频或转写音频。
+以下 RAG 和视频脚本使用 Python 3.10+ 标准库。视频内容读取需要 Agent 的浏览器和网页搜索能力，链接脚本本身只解析跳转和候选 ID，不下载视频或转写音频。
 
 ```bash
 python3 rag-knowledge-chunking/scripts/chunk.py input.md --out chunks
