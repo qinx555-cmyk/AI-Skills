@@ -6,11 +6,74 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ls-research-rubric' / 'scripts'))
 from model_pilot import check_draw, draw, select_three, ticket
-from pilot_pool import SOURCE, eligible_models
+from pilot_pool import SOURCE, api_catalog, eligible_models
 
 
 def row(mid, name=None, vendor='sample'):
     return dict(id=mid, name=name or mid, vendor=vendor)
+
+
+class ApiCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.chat = ['demo/claude-99', 'qwen99-vl', 'gemini-99-flash']
+        self.data = [dict(id=mid, owned_by='demo') for mid in self.chat]
+
+    def test_full_list_filtered_only_at_draw(self):
+        data = self.data + [dict(id=mid, owned_by='demo') for mid in (
+            'qwen99-vl-highspeed', 'qwen99-embedding', 'gemini-image-99', 'grok-99-auto', 'opaque')]
+        data.extend([dict(id='glm-99', owned_by='demo', label='ＧＰＴ 99', max_tokens=100),
+                     dict(id='mistral-99', owned_by='demo', supports_chat=False),
+                     dict(id='kimi-99', owned_by='demo', output_modalities=['audio']),
+                     dict(id='llama-99', owned_by=None)])
+        catalog = api_catalog(dict(data=data, total=len(data), has_more=False))
+        self.assertEqual([m['id'] for m in catalog['models']], [m['id'] for m in data])
+        self.assertEqual(catalog['models'][0], row(self.chat[0], vendor='demo'))
+        self.assertEqual(catalog['models'][-4], row('glm-99', 'ＧＰＴ 99', 'demo'))
+        self.assertEqual(eligible_models(catalog), sorted(self.chat))
+        info = ticket('t', 'r', 'q', 'a', 'b', 'text', sorted(self.chat), catalog=catalog)
+        check_draw(draw(info), info)
+
+    def test_local_review_stale_ids_and_non_overridable_blocks(self):
+        ids = ['audited', 'router', 'fake-gpt', 'audio-9', 'manual']
+        data = self.data + [dict(id=mid, owned_by='demo') for mid in ids]
+        catalog = api_catalog(dict(data=data), include=self.chat[1:] + ids + ['old'],
+                              exclude={'old': 'obsolete', 'manual': 'alias'})
+        self.assertEqual(eligible_models(catalog), sorted(self.chat[1:] + ['audited']))
+        self.assertEqual(catalog['exclude']['manual'], 'alias')
+        self.assertNotIn('old', catalog['exclude'])
+        for config in [dict(include=[]), dict(include='invalid'), dict(exclude={'old': ''})]:
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                api_catalog(dict(data=data), **config)
+
+    def test_type_labels_are_not_display_names(self):
+        data = [dict(item, label='chat') for item in self.data]
+        kinds = ['image', 'embedding', 'video', 'ocr', 'decisions', 'rerank']
+        data += [dict(id=f'glm-9-{i}', owned_by='demo', label=kind) for i, kind in enumerate(kinds)]
+        catalog = api_catalog(dict(data=data), include=[m['id'] for m in data])
+        self.assertEqual(catalog['models'], [row(item['id'], vendor='demo') for item in data])
+        self.assertEqual(eligible_models(catalog), sorted(self.chat))
+        for item in data[len(self.chat):]:
+            self.assertIn(item['label'], catalog['exclude'][item['id']])
+
+    def test_version_order_aliases(self):
+        versions = [('opus', 1), ('opus', 2), ('haiku', 1), ('sonnet', 1)]
+        preferred = [f'claude-99.{n}-{series}' for series, n in versions]
+        aliases = [f'claude-{series}-99-{n}' for series, n in versions]
+        data = [dict(id=mid, owned_by='demo', label='chat') for mid in aliases + preferred]
+        self.assertEqual(eligible_models(api_catalog(dict(data=data))), sorted(preferred))
+        for item in data:
+            item.pop('label')
+        catalog = api_catalog(dict(data=data[::-1]), exclude={preferred[0]: 'unavailable'})
+        self.assertEqual(eligible_models(catalog), sorted([aliases[0]] + preferred[1:]))
+
+    def test_no_partial_or_error_catalog(self):
+        for props in [dict(error={'message': 'test'}), dict(code=401), dict(success=False),
+                      dict(data=[]), dict(status='failed'), dict(has_more=True), dict(next_cursor='n'),
+                      dict(total=4), dict(truncated=True), dict(pagination={'page': 2}),
+                      dict(meta={'total_count': 9}), dict(links={'next': 'n'}),
+                      dict(data=self.data + self.data), dict(data=self.data + [None])]:
+            with self.subTest(props=props), self.assertRaises(ValueError):
+                api_catalog(dict({'data': self.data}, **props))
 
 
 class PoolTests(unittest.TestCase):

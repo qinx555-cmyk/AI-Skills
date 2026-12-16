@@ -24,10 +24,29 @@ def unique(pairs):
     return result
 
 
-from evidence_trace import verify_answer
+from evidence_trace import assess_handoff, assess_scope, local, read, verify_answer
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from loop_guard import Gate
+from delivery_checks import verify_answer_delivery
 
 
 def validate(data, material, root=None):
+    root = root or material.parent
+    review = data.get('review', {})
+    gate = Gate(root, 'answer', data['task_id'], data['revision'], [material], data,
+                [review.get('reviewer')], data['question'])
+    with gate.capture():
+        try:
+            receipt = local(root, review['evidence'])
+        except ValueError as exc:
+            raise ValueError('独立终审记录 文件缺失或不在本题目录内') from exc
+        gate.include(read(receipt), 'independent')
+        _validate(data, material, root)
+        gate.approve()
+    print(f"交接记录校验通过：{len(data['requirements'])} 项题面要求，{len(data['claims'])} 项主张。")
+
+
+def _validate(data, material, root):
     verify_answer(data, material, root or material.parent)
     check(text(data["revision"]) and data["issues"] == [], "版本不明或仍有未解决缺陷")
     review = data["review"]
@@ -55,7 +74,9 @@ def validate(data, material, root=None):
         check(type(claim["numeric"]) is bool, f"{key} 未判定是否需复算")
         if claim["numeric"]:
             check(isinstance(claim["calculation"],dict), f"{key} 缺独立复算依据")
-    print(f"交接记录校验通过：{len(requirements)} 项题面要求，{len(claims)} 项主张。")
+    assess_scope(data, root or material.parent)
+    assess_handoff(data)
+    verify_answer_delivery(data, body, read(local(root or material.parent, review["evidence"])))
 
 
 if __name__ == "__main__":

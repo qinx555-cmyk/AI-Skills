@@ -22,6 +22,21 @@ def verify(quote, numerator='8', result='20', unit='%', *, excerpt=None,
     calculate(dict(calculation=calc, quote=quote, evidence_ids=['row']), evidence, ROOT, fields)
 
 
+def ratio(top, bottom, result, unit='无量纲', *, denominator='40', same_row=False):
+    raw = [f'8 {top}'.strip(), f'{denominator} {bottom}'.strip()]
+    inputs = [dict(value='8', evidence_id='A'),
+              dict(value=denominator, evidence_id='A' if same_row else 'B')]
+    for row, u in zip(inputs, (top, bottom)):
+        if u:
+            row['unit'] = u
+    captures = {'A': ' / '.join(raw)} if same_row else {'A': raw[0], 'B': raw[1]}
+    evidence = {k: dict(excerpt=v) for k, v in captures.items()}
+    calc = dict(op='ratio', inputs=inputs, unit=unit, result=result, places=len(result.partition('.')[2]))
+    quote = '比值为 ' + result + ('' if unit == '无量纲' else ' ' + unit)
+    calculate(dict(calculation=calc, quote=quote, evidence_ids=list(evidence)),
+              evidence, ROOT, fields, captures=captures, body=quote)
+
+
 class TestPercentClaims(unittest.TestCase):
     def test_both_workflows_use_the_same_check(self):
         self.assertEqual((UP / 'review_checks.py').read_bytes(),
@@ -116,6 +131,43 @@ class TestPercentClaims(unittest.TestCase):
             calculate(item, inp, ROOT, fields)
             with self.subTest(op=op), self.assertRaisesRegex(ValueError, '结果或单位'):
                 calculate(dict(item, quote=bad), inp, ROOT, fields)
+
+    def test_dimensionless_ratio_converts_before_rounding(self):
+        ratio('', '', '0.2')
+        ratio('mg', 'mg', '0.2000')
+        for same_row in (False, True):
+            with self.subTest(same_row=same_row):
+                ratio('mg', 'g', '0.0002', same_row=same_row)
+                with self.assertRaisesRegex(ValueError, '独立复算不符，应为 0.0002'):
+                    ratio('mg', 'g', '0.2000', same_row=same_row)
+        ratio('g', 'mg', '200', '倍')
+        ratio('mg', 'g', '0.0003', denominator='32')  # 0.00025 按四位小数四舍五入
+        for micro in ('µ', 'μ', 'u'):
+            ratio(micro + 'g', 'mg', '0.0002')
+            ratio('mL', micro + 'L', '200')
+        with self.assertRaisesRegex(ValueError, '分母为零'):
+            ratio('mg', 'g', '0', denominator='0')
+
+    def test_quotient_units_and_unsupported_conversions(self):
+        ratio('mg', 'mL', '0.2', 'mg/mL')
+        ratio('mg', 'kg', '0.2', 'mg / kg')
+        ratio('mg', 'kg', '0.0000002')
+        ratio('mg', '', '0.2', 'mg')
+        for top, bottom, unit in [
+            ('mg', 'mL', '无量纲'), ('mg', 'G', '倍'), ('mg', 'mg/kg', '倍'),
+            ('mg', '', '无量纲'), ('', 'mg', '无量纲'), ('mg', 'kg', 'mg/g'),
+            ('mg', 'g', '毫克'), ('mg', 'g', '%'),
+        ]:
+            with self.subTest(top=top, bottom=bottom, unit=unit), self.assertRaisesRegex(ValueError, 'external'):
+                ratio(top, bottom, '0.2', unit)
+
+    def test_ratio_cannot_hide_printed_units(self):
+        calc = dict(op='ratio', result='0.2', unit='无量纲', places=1,
+                    inputs=[dict(evidence_id='E', value=x) for x in ('8', '40')])
+        item = dict(calculation=calc, quote='比值为 0.2', evidence_ids=['E'])
+        for excerpt in ('8 mg / 40 g', '8mg/40g'):
+            with self.subTest(excerpt=excerpt), self.assertRaisesRegex(ValueError, '原数不在留证摘录'):
+                calculate(item, {'E': dict(excerpt=excerpt)}, ROOT, fields)
 
     def test_repeated_number_in_answer(self):
         calc = dict(op='percent', result='20', unit='%', places=0,

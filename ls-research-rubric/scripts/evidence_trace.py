@@ -65,7 +65,7 @@ def complete(item):
     if item['decision']=='有条件支持':
         fields(item,'condition')
 
-def verify_answer(a,answer,root):
+def verify_answer(a,answer,root, *, allow_legacy_synthesis=False):
     fields(a,'task_id cutoff revision question')
     ensure(a['review']['trace_sha256']==digest(a),'上游记录变动，重新核验并签审')
     ensure(a['review']['sha256']==hashlib.sha256(Path(answer).read_bytes()).hexdigest(),'答案版本错配')
@@ -114,10 +114,80 @@ def verify_answer(a,answer,root):
             ensure(v['condition'] in v['quote'],c+' 条件未写入答案原句')
         evidence_used.update(ids(v['evidence_ids'],ev,c))
         ensure(c in need or v.get('supplement') is True,c+' 未关联题意且未标补充')
-    independent(a,root,read,fields,review_basis(a))
+    for q, scope in a.get('openness', {}).items():
+        for route in scope.get('alternatives', []):
+            evidence_used.update(ids(route['evidence_ids'], ev, q + ' 替代路线'))
+    # 只把通过裁决及独立复核的舍弃依据计入台账，不扩展可用于评分的主张。
+    evidence_used.update(independent(a,root,read,fields,review_basis(a),
+                                     allow_legacy_synthesis=allow_legacy_synthesis))
     ensure(evidence_used==set(ev) and {x['source_id'] for x in ev.values()}==set(src),'主台账含游离证据或来源')
 
-def verify_release(r,answer,workbook,root):
+def assess_scope(record, root):
+    """新版交接核对题意分类与开放路径。只读历史证据、旧清单回放不补造审签。"""
+    receipt = read(local(root, record['review']['evidence']))
+    def substantive(row, names):
+        fields(row, names)
+        ensure(all(identity(row[key]).strip('。 ') not in {'无', '略', '同上', '已核', 'ok', '不适用'}
+                   for key in names.split()), '未给实际理由 ' + names)
+    substantive(receipt, 'scope_check')
+    scope = record.get('openness')
+    ensure(isinstance(scope, dict) and scope.keys() == record['requirements'].keys(),
+           '各小问须独立核查可答性和可接受的替代路径 openness')
+    for cid, claim in record['claims'].items():
+        role = claim.get('role')
+        ensure(role in ('explicit', 'necessary', 'conditional', 'background'),
+               cid + ' 缺主张分类 role')
+        ensure((role == 'background') == claim.get('supplement', False),
+               cid + ' 补充背景与 supplement 不一致')
+        if role == 'necessary':
+            substantive(claim, 'necessity')
+        if role == 'conditional':
+            substantive(claim, 'when')
+            ensure(claim['when'] in claim['quote'], cid + ' 适用前提未落到答案原句')
+    for q, item in scope.items():
+        substantive(item, 'access')
+        paths = item.get('alternatives')
+        ensure(isinstance(paths, list), q + ' 缺替代路径数组')
+        if not paths:
+            substantive(item, 'exclusive')
+            continue
+        ensure('exclusive' not in item, q + ' 已有替代路径却声明无替代')
+        seen = set()
+        for path in paths:
+            substantive(path, 'answer boundary')
+            label = identity(path['answer'])
+            ensure(label not in seen, q + ' 替代路线重复')
+            seen.add(label)
+            ids(path['evidence_ids'], record['evidence'], q + ' 替代路线')
+
+
+def assess_handoff(record):
+    """核对内部任务交接。材料与工具可达性由评分端在抽签前另查。"""
+    plan = record.get('handoff')
+    ensure(isinstance(plan, dict) and plan.get('schema') == 'bench-handoff-v1',
+           '缺少新版任务交接 handoff，旧卷只能凭原冻结清单回放')
+    def substantive(value):
+        return meaningful(value) and identity(value).strip('。 ') not in {
+            '无', '略', '同上', '已核', 'ok', '不适用', '待定'}
+    for name in ('original', 'ability', 'difficulty_source', 'materials'):
+        ensure(substantive(plan.get(name)), '任务交接缺具体依据 ' + name)
+    ensure(plan.get('mode') in ('open', 'prompt', 'attachment', 'closed', 'clarification'),
+           '任务交接须明确答题模式')
+    ensure(plan.get('retrieval') in ('combined', 'mcp-only', 'none', 'pending'),
+           '任务交接须明确检索权限')
+    ensure(plan['mode'] != 'closed' or plan['retrieval'] == 'none', '封闭题不能开放检索')
+    # 极短事实回答（包括“无”）可以合格，不能用一般审核意见的禁用词表。
+    minimum, mapping = plan.get('minimum_answer'), plan.get('minimum_by_need')
+    ensure(isinstance(minimum, str) and minimum.strip(), '缺最小充分答案')
+    ensure(isinstance(mapping, dict) and mapping.keys() == record['requirements'].keys(),
+           '最小充分答案未逐问对齐')
+    for need, quote in mapping.items():
+        ensure(isinstance(quote, str) and quote.strip() and quote in minimum,
+               need + ' 缺最小充分答案中的对应原句')
+    return plan
+
+
+def verify_release(r,answer,workbook,root, *, allow_legacy_synthesis=False):
     from openpyxl import load_workbook
     from contextlib import closing
     ensure(isinstance(r,dict) and r.get('upstream_review'), '缺上游正式核验记录，历史重建台账仅可作线索')
@@ -127,7 +197,7 @@ def verify_release(r,answer,workbook,root):
     upstream=local(root,r['upstream_review'])
     ensure(hashlib.sha256(upstream.read_bytes()).hexdigest()==r['upstream_sha256'],'上游记录已变更')
     a=read(upstream)
-    verify_answer(a,answer,upstream.parent)
+    verify_answer(a,answer,upstream.parent, allow_legacy_synthesis=allow_legacy_synthesis)
     ensure(a['task_id']==r['task_id'],'上游题号错配')
     who = identity(r['review']['reviewer'])
     makers = {identity(x) for x in a['authors']}
@@ -274,6 +344,9 @@ def impact(a,r,changed):
     c = {k for k,v in a['claims'].items() if e.intersection(v['evidence_ids'])}
     affected = {i for i,v in r['checks'].items() if any(c.intersection(x['claim_ids'])
                 for paths in v.get('links',{}).values() for x in paths)}
+    for q, row in a.get('openness', {}).items():
+        if any(e.intersection(route['evidence_ids']) for route in row['alternatives']):
+            affected.update(r['requirements'][q])
     return {'sources':sorted(expanded), 'evidence':sorted(e),'claims':sorted(c),'criteria':sorted(affected)}
 
 
@@ -284,7 +357,9 @@ def verified_impact(args, record):
            '需要正式评分记录，旧台账须先另行核对版本与来源映射')
     ensure(args.answer and args.workbook, '请同时提供 --answer 和 --workbook')
     ensure(record['review']['approved'] is True and record['issues']==[], '评分记录未通过或仍有未决问题')
-    a = verify_release(record, args.answer, args.workbook, args.record.parent)
+    replay = bool(args.expect_freeze and args.manifest and args.expect_manifest)
+    a = verify_release(record, args.answer, args.workbook, args.record.parent,
+                       allow_legacy_synthesis=replay)
     if record.get('scope') == 'score':
         ensure(args.expect_freeze, '正式评测须核实独立留存的冻结标识')
     if args.expect_freeze is not None or args.manifest or args.expect_manifest or args.expect_trace:

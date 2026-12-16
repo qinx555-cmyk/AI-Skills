@@ -25,14 +25,15 @@ class RiskRelease(unittest.TestCase):
         cls.run_release(deepcopy(cls.baseline))
 
     @classmethod
-    def run_release(cls, record, **kwargs):
+    def run_release(cls, record, *, root=None, **kwargs):
+        root = root or cls.root
         record["review"]["trace_sha256"] = fx.digest(record)
         with redirect_stdout(StringIO()):
-            validate(record, cls.root / "answer.md", cls.root / "table.xlsx", root=cls.root, **kwargs)
+            validate(record, root / "answer.md", root / "table.xlsx", root=root, **kwargs)
 
     def reject(self, record):
-        with self.assertRaises((ValueError, KeyError)):
-            self.run_release(record)
+        with fx.probe_dir(self.root) as root, self.assertRaises((ValueError, KeyError)):
+            self.run_release(record, root=root)
 
     def sample(self, i=0):
         record = deepcopy(self.baseline)

@@ -1,11 +1,11 @@
-"""Validate the 1211 delivery. Only --write-manifest creates a new file."""
+"""验收 1211 交付，设计态自动登记退回项并继承复验。冻结回放只读。"""
 
 import argparse
 import hashlib
 import json
 import re
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -16,10 +16,15 @@ from audit_1211 import HOME, audit, rows
 from template_1211 import validate_template
 from evidence_trace import canonical, digest, identity, local, read, verify_release
 from review_checks import attachment
+from evidence_trace import assess_handoff, assess_scope
+from fair_review import fairness
 from model_pilot import verify_pilot
 from grading_boundaries import JudgmentLedger, paper, risk_marks, verify_boundaries
 from risk_rules import parse_rule, split_links, substantive
 from trace_integrity import identifiers, verify_trace
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from loop_guard import Gate
+from delivery_checks import verify_answer_delivery, verify_rubric_delivery
 
 PILOT_POLICY = "approved-non-gpt-v1"
 
@@ -192,7 +197,7 @@ def v3_freeze_id(record):
                       "rules": v2_freeze_id(record)})
 
 
-def freeze_id(record):
+def v4_freeze_id(record):
     prior = v3_freeze_id(record)
     if not record["hazards"]:
         return prior
@@ -201,9 +206,23 @@ def freeze_id(record):
     return canonical({"schema": "1211-freeze-v4", "previous": prior, "risk_rules": rules})
 
 
+def freeze_id(record):
+    # 试答结果不参与事前规则指纹。完整校准和判卷记录另由清单绑定。
+    prior = canonical({'schema': '1211-freeze-v5', 'previous': v4_freeze_id(record)})
+    if 'judge_plan' not in record:
+        return prior
+    return canonical({'schema': '1211-freeze-v6', 'previous': prior,
+                      'judges': sorted(record['judges']),
+                      'preset': record['judge_plan']['calibration']['sha256']})
+
+
 def manifest_for(record, frozen, ledger):
     return {"schema": "1211-manifest-v1", "task_id": record["task_id"],
+            **({"ai_judges": sorted(record["judges"]), "judge_plan_sha256": canonical(record["judge_plan"])}
+               if "judge_plan" in record else {}),
             "revision": record["revision"], "freeze_id": frozen,
+            **({"fairness_sha256": canonical(record["fairness"])}
+               if frozen == freeze_id(record) else {}),
             "rubric_sha256": record["review"]["rubric_sha256"],
             "answer_sha256": record["review"]["answer_sha256"],
             "upstream_sha256": record["upstream_sha256"], "pilot_policy": PILOT_POLICY,
@@ -218,6 +237,9 @@ def check_manifest(expected, path, trusted_sha):
     raw = Path(path).read_bytes()
     require(hashlib.sha256(raw).hexdigest() == trusted_sha, "独立冻结清单摘要不符")
     saved = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+    # 冻结时的回归附件已由外部保管的清单摘要固定，不拿最新任务状态改判历史卷。
+    if isinstance(saved, dict) and 'regression_sha256' in saved and 'regression_sha256' not in expected:
+        require(re.fullmatch('[a-f0-9]{64}', saved.pop('regression_sha256')), '复验凭据摘要无效')
     require(isinstance(saved, dict) and saved == expected,
             "冻结清单与当前版本、原表、试答材料或同卷最终判定不一致")
 
@@ -237,7 +259,10 @@ def check_people(record, root, upstream):
     require(not (voters & (makers | informed))
             and final not in makers | voters | prior, "制作者、独立盲判者与终审者须分离，含上游")
     require(type(record["high_impact"]) is bool, "需明确是否为高影响评测")
-    require(not record["high_impact"] or len(voters) >= 2, "高影响评测缺两份独立初判")
+    if 'handoff' in upstream:
+        require(len(voters) == 3, '须登记 3 个独立 AI Judge')
+    else:
+        require(not record["high_impact"] or len(voters) >= 2, "历史高影响评测缺两份独立初判")
     ballots, hashes = record.get("ballots"), record.get("ballot_sha256")
     require(isinstance(ballots, dict) and isinstance(hashes, dict)
             and set(ballots) == set(hashes) == judges, "独立初判原卷与摘要须逐人对应")
@@ -342,7 +367,19 @@ def check_combinations(record, caps, trial, edits):
 def validate(record, answer, workbook, expect_freeze=None, root=None, *,
              manifest=None, expect_manifest=None, write_manifest=None, expect_trace=None):
     root = root or answer.parent
-    upstream = verify_release(record, answer, workbook, root)
+    replay_pinned = bool(expect_freeze and manifest and expect_manifest and not write_manifest)
+    gate = None
+    if not replay_pinned and record.get('scope') != 'score':
+        gate = Gate(root, 'rubric', record['task_id'], record['revision'], [answer, workbook],
+                    record, [record['review'].get('reviewer')], '')
+    with gate.capture() if gate else nullcontext():
+        return _validate(record, answer, workbook, expect_freeze, root, manifest, expect_manifest,
+                         write_manifest, expect_trace, replay_pinned, gate)
+
+
+def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_manifest,
+              write_manifest, expect_trace, replay_pinned, gate):
+    upstream = verify_release(record, answer, workbook, root, allow_legacy_synthesis=replay_pinned)
     log = []
     override = record.get("k_weight_override")
     if "k_weight_override" in record:
@@ -355,7 +392,7 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
             "只可在新建设计验收时另存冻结清单，禁止从待判记录生成基准")
     # 新设计一律对照内置空白版。已冻结原卷复核仍以其独立留存的文件摘要和清单为准。
     if not scoring:
-        validate_template(workbook)
+        validate_template(workbook, replay_pinned=replay_pinned)
     # 仅按独立保管的旧冻结号及原清单重放旧版。新设计不能靠删掉检查记录降级。
     historical = scoring and bool(record["hazards"]) and expect_freeze == v3_freeze_id(record)
     title, question, weights, caps, process, failures = worksheet(
@@ -420,7 +457,10 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
     else:
         require(record.get("execution_trace") is None, "无 K 考点，不能混入其他轨迹判定")
 
-    frozen = v3_freeze_id(record) if historical else freeze_id(record)
+    # 允许已签原件只读重放，绝不由缺字段自动选择旧规则，也不签发旧清单。
+    prior = bool(manifest and expect_manifest and not write_manifest and
+                 expect_freeze in {v3_freeze_id(record), v4_freeze_id(record)})
+    frozen = expect_freeze if prior else freeze_id(record)
     ledger = JudgmentLedger(record, frozen, ids=ids, process=process)
 
     def trial(case, rid, mode, *, direct=None):
@@ -528,10 +568,33 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
     verify_boundaries(record, set(failures), trial, risk_rows=risk_rows)
     if expect_freeze is not None:
         require(frozen == expect_freeze, "与事前冻结的版本、文件或任务条件不符")
+    tested = None
+    if not prior:
+        assess_scope(upstream, local(root, record["upstream_review"]).parent)
+        # 旧 v5 缺交接字段时只允许按事前独立清单原样回查。下文仍逐项核实清单。
+        replay = manifest and expect_manifest and expect_freeze == frozen and not write_manifest
+        if 'handoff' in upstream or not replay:
+            assess_handoff(upstream)
+        tested = fairness(record, upstream, set(failures), trial)
+    if 'handoff' in upstream:
+        from judge_controls import verify_controls
+        verify_controls(record, root, upstream, weights, caps, process)
+    else:
+        require('judge_plan' not in record, '历史版不得混入新校准记录')
     # 重放留存的三份原卷，不再调用模型。未留证的版本仅可另作历史比对。
     verify_pilot(record, root, question, upstream, weights, caps, process,
-                 answer=answer, workbook=workbook, ledger=ledger)
+                 answer=answer, workbook=workbook, ledger=ledger, tested=tested)
+    if not scoring and not replay_pinned:
+        answer_root = local(root, record["upstream_review"]).parent
+        receipt = read(local(answer_root, upstream["review"]["evidence"]))
+        answer_urls = verify_answer_delivery(upstream, md.split(question, 1)[1], receipt)
+        verify_rubric_delivery(record, upstream, workbook, answer_urls)
     current = manifest_for(record, frozen, ledger)
+    if gate:
+        gate.question = question
+        receipt = gate.approve(upstream)
+        if receipt:
+            current['regression_sha256'] = receipt
     if scoring or manifest is not None or expect_manifest is not None:
         check_manifest(current, manifest, expect_manifest)
     if write_manifest is not None:
@@ -541,6 +604,8 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
         print("冻结清单 SHA256", hashlib.sha256(raw).hexdigest())
     known = total - sum(weights[k] for k in pending)
     result = f"正文及可核项 {known}，正式分待核" if pending else f"定稿实测 {known}/{total}"
+    if 'handoff' not in upstream:
+        print("按原清单回放历史版，不构成新版设计验收。")
     print(f"验收记录校验通过：{title}，{len(ids)} 个考点，{len(hazards)} 类高影响错误，{result}。")
     print(f"冻结标识 {frozen}")
 

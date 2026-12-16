@@ -8,7 +8,8 @@ import secrets
 import sys
 
 from evidence_trace import canonical, fields, identity, local, read
-from pilot_pool import SOURCE, eligible_models
+from fair_review import coverage_plan, check_trial, crosscheck, pilot_conditions
+from pilot_pool import API_SOURCE, eligible_models, verified_model
 from trace_integrity import verify_trace
 from review_checks import attachment, require
 
@@ -25,7 +26,7 @@ def text_hash(text):
 
 
 def ticket(task, revision, question, answer_hash, rubric_hash, conditions, models, *,
-           catalog=None, historical=False, legacy=False):
+           catalog=None, historical=False, legacy=False, coverage=None):
     require(isinstance(models, list), "需要模型清单")
     candidates = sorted({m.strip() for m in models if m.strip()})
     require(candidates and len(candidates) == len({identity(m) for m in candidates}),
@@ -35,23 +36,54 @@ def ticket(task, revision, question, answer_hash, rubric_hash, conditions, model
     info = dict(task_id=task, revision=revision, question_sha256=text_hash(question),
                 answer_sha256=answer_hash, rubric_sha256=rubric_hash,
                 conditions_sha256=text_hash(conditions), models=candidates)
+    if coverage is not None:
+        coverage_plan(coverage, question)
+        info['coverage_sha256'] = canonical(coverage)
     if not historical:
         require(candidates == eligible_models(catalog), '候选池与平台目录筛选结果不符')
         info['catalog'] = catalog
     return info
 
 
+def _preferred_families(info):
+    """仅新 API 目录按厂商和模型 ID 双重匹配。历史抽签沿用原排序。"""
+    catalog = info.get('catalog') or {}
+    if catalog.get('source') != API_SOURCE:
+        return {}
+    prefixes = {'google': 'gemini-', 'anthropic': 'claude-'}
+    families = {}
+    for row in catalog['models']:
+        vendor, mid = identity(row['vendor']), row['id']
+        if vendor in prefixes and identity(mid).startswith(prefixes[vendor]):
+            families[mid] = vendor
+    return families
+
+
 def select_three(info, nonce, unavailable=()):
-    """用同一份随机数给候选模型排序，不放回地取前三名。"""
+    """同一份随机排序依次覆盖两家、优先两家、其余补缺。替补不动其他卷。"""
     models = info['models']
     require(len({identity(m) for m in models}) == len(models) >= PILOT_SIZE,
             '至少需要 3 个不同的可用模型')
     ranked = sorted(models, key=lambda model: canonical([info, nonce, model]))
+    families = _preferred_families(info)
+    selected = []
+
+    def add_one():
+        require(ranked, '替补后不足 3 个不同的可用模型')
+        covered = {families[m] for m in selected if m in families}
+        preferred = [m for m in ranked if m in families]
+        missing = [m for m in preferred if families[m] not in covered]
+        pick = (missing or preferred or ranked)[0]
+        selected.append(pick)
+        ranked.remove(pick)
+
+    for _ in range(PILOT_SIZE):
+        add_one()
     for model in unavailable:
-        require(model in ranked[:PILOT_SIZE], '不可跳过未抽中或已替补的模型')
-        ranked.remove(model)
-        require(len(ranked) >= PILOT_SIZE, '替补后不足 3 个不同的可用模型')
-    return ranked[:PILOT_SIZE]
+        require(model in selected, '不可跳过未抽中或已替补的模型')
+        selected.remove(model)
+        add_one()
+    return selected
 
 
 def draw(info):
@@ -117,7 +149,7 @@ def main():
         parser.add_argument(field, type=Path)
     for field in ('task', 'revision', 'conditions'):
         parser.add_argument('--' + field, required=True)
-    parser.add_argument('--catalog', type=Path, required=True, help='本次评测平台的文本模型清单 JSON')
+    parser.add_argument('--catalog', type=Path, required=True, help='指定平台模型目录 JSON')
     parser.add_argument('--failures', type=Path, help='按原签顺序替补，仅限有调用故障记录时使用')
     args = parser.parse_args()
     catalog = read(args.catalog)
@@ -156,8 +188,10 @@ def pilot_files(record, root, upstream, answer, workbook):
         reserved.append(root / record['execution_trace']['path'])
     if upstream.get('mode') == 'synthesis':
         prod = upstream['production']
-        reserved.extend(prior.parent / item['path']
-                        for item in [*prod['drafts'].values(), prod['ruling']])
+        files = [*prod['drafts'].values(), prod['ruling']]
+        if 'initial' in prod:
+            files.extend([prod['initial'], *prod['supplements'].values()])
+        reserved.extend(prior.parent / item['path'] for item in files)
     return read(receipt), unique_files(root, reserved)
 
 
@@ -169,7 +203,67 @@ def comment(obj, key):
     return value.strip()
 
 
-def verify_pilot(record, root, question, upstream, weights, caps, process, *, answer=None, workbook=None, ledger):
+def verify_api_receipts(trials, catalog, digest, file_for, *, question_sha256=None):
+    """API 原卷须各有独立回执，三次请求的正文摘要和输出上限须相同。"""
+    response_ids, settings, calls = set(), None, {}
+    for trial in trials:
+        call = read(file_for(trial['api_call'], '试答 API 回执'))
+        fields(call, 'response_id started_at finished_at finish_reason')
+        # 首版接口只接受请求与回包 ID 完全相等的结果，两者共用 model。
+        # 支持别名后须记录两个 ID，绝不把空值或不同版本视为同一模型。
+        retrieval = 'retrieval' in catalog
+        if retrieval:
+            require(call.get('schema') == 'v3', '检索试答须保留 v3 回执')
+        else:
+            require(call.get('schema', 'v1') in ('v1', 'v2') and 'retrieval' not in call['binding'],
+                    '未知的 API 回执格式')
+        if call.get('schema') in ('v2', 'v3') or 'returned_model' in call:
+            fields(call, 'returned_model')
+        require(call['response_id'] not in response_ids and call['status'] == 'received'
+                and call['run_id'] == trial['run_id'] and call['model'] == trial['model']
+                and verified_model(catalog, call['model'], call.get('returned_model', call['model']))
+                and call['draw_sha256'] == digest
+                and call['submission_sha256'] == trial['submission']['sha256'],
+                'API 回执与原签、模型、调用或原卷不符')
+        if retrieval:
+            from pilot_research import verify_rounds
+            if question_sha256:
+                binding = call['binding']
+                require(binding.get('normalized_input_sha256', binding['input_sha256']) == question_sha256,
+                        '试答首轮输入与题面不一致')
+            verify_rounds(call, catalog, response_ids)
+        else:
+            response_ids.add(call['response_id'])
+        binding = call['binding']
+        require(binding['source'] == API_SOURCE and re.fullmatch('[a-f0-9]{64}', binding['input_sha256'])
+                and type(binding['max_tokens']) is int and binding['max_tokens'] > 0
+                and (settings is None or settings == binding), 'API 输入或条件不一致')
+        settings = binding
+        calls[trial["run_id"]] = call
+    return calls
+
+
+def dispute_sources(record, upstream, response, trace_text=''):
+    """只在已经核实过的题卷及证据关系中，为每个考点单独建立可回查范围。"""
+    allowed = {}
+    for rid, item in record['checks'].items():
+        if 'required_skills' in item:
+            allowed[rid] = {'trace': trace_text} if trace_text else {'task_basis': item['task_basis']}
+        elif 'links' in item:
+            allowed[rid] = {eid: upstream['evidence'][eid]['excerpt']
+                            for links in item['links'].values() for link in links
+                            for eid in link['evidence_ids']}
+        else:
+            allowed[rid] = {'submission': response, 'task_basis': item['task_basis']}
+    # 已逐条通过公平性验证的其他解法，可能使用不同于参考答案的独立原件。
+    for need, items in record.get('fairness', {}).get('alternatives', {}).items():
+        for item, route in zip(items, upstream['openness'][need]['alternatives']):
+            allowed[item['id']].update({eid: upstream['evidence'][eid]['excerpt']
+                                        for eid in route['evidence_ids']})
+    return allowed
+
+
+def verify_pilot(record, root, question, upstream, weights, caps, process, *, answer=None, workbook=None, ledger, tested=None):
     """验收真实开发卷。低分可以成立，满分也必须有逐项反查。"""
     pilot = record.get('pilot')
     require(isinstance(pilot, dict), '缺少随机模型试答和反查记录')
@@ -184,11 +278,11 @@ def verify_pilot(record, root, question, upstream, weights, caps, process, *, an
     review = record['review']
     info = ticket(record['task_id'], record['revision'], question, review['answer_sha256'],
                   review['rubric_sha256'], record['conditions'], pick['models'],
-                  catalog=pick.get('catalog'))
+                  catalog=pick.get('catalog'), coverage=pilot.get('coverage'))
     check_draw(pick, info)
     for trial in trials:
         fields(trial, 'model run_id solver')
-        require(trial.get('source') == SOURCE, '试答来源须为指定评测平台')
+        require(trial.get('source') == info['catalog']['source'], '试答来源与指定平台原签不一致')
     selected = pick['selected']
     if 'failures' in pilot:
         failures = read(file_for(pilot['failures'], '试答调用故障'))
@@ -198,6 +292,23 @@ def verify_pilot(record, root, question, upstream, weights, caps, process, *, an
             '实际试答模型与抽签不一致或模型重复')
     for key, label in [('run_id', '试答执行批次 run_id'), ('solver', '试答者 solver')]:
         require(len({identity(t[key]) for t in trials}) == len(trials), label + ' 重复')
+    if tested is not None:
+        coverage_plan(pilot.get('coverage'), question, upstream['requirements'])
+        require(info['catalog']['source'] == API_SOURCE and 'retrieval' in info['catalog'],
+                '新设计须使用指定平台的官方 API 和同版自主检索回执')
+        if 'handoff' in upstream:
+            import pilot_mcp, pilot_pharma
+            from pilot_research import COMBINED
+            rules = info['catalog']['retrieval']
+            modes = {COMBINED: 'combined', pilot_mcp.VERSION: 'mcp-only'}
+            require(rules.get('version') in modes, '旧检索版本只允许历史回放')
+            mode = modes[rules['version']]
+            pilot_conditions(upstream, pilot['coverage'], mode)
+            mcp = rules['mcp'] if mode == 'combined' else rules
+            require(set(mcp['routes']) == set(pilot_pharma.SPECS),
+                    '检索工具清单与任务交接不符')
+            comment(pilot, 'difficulty_check')
+    collected = []
     excluded = {identity(person) for person in [*record['authors'], *upstream['authors'],
                 *record['judges'], review['reviewer'], receipt['reviewer'], receipt['challenger']]}
     for trial in trials:
@@ -215,21 +326,40 @@ def verify_pilot(record, root, question, upstream, weights, caps, process, *, an
         fields(grade, 'judge')
         require(grade['judge'] in record['judges'], '试答须由登记的独立盲判者判卷')
         pending = verify_marks(grade, response, weights, caps, process)
-        verify_grade(trial, grade, pending, weights, caps, process, file_for, record)
+        trace_text = verify_grade(trial, grade, pending, weights, caps, process, file_for, record)
         ledger.register(response, trial.get('trace', {}).get('sha256'),
                         grade['verdicts'], grade['hits'], grade['final'])
-        if 'ballots' in trial or record['high_impact']:
+        votes = []
+        collected.append((trial, grade, response, votes))
+        if 'handoff' in upstream or 'ballots' in trial or record['high_impact']:
             ballots = trial.get('ballots')
-            require(isinstance(ballots, dict) and ballots.keys() <= set(record['judges'])
-                    and grade['judge'] in ballots and len(ballots) >= (2 if record['high_impact'] else 1),
-                    '高影响试答须逐卷保留两份独立原始判票')
+            if 'handoff' in upstream:
+                require(isinstance(ballots, dict) and ballots.keys() == set(record['judges'])
+                        and len(ballots) == 3, '每卷须有 3 个独立 AI Judge 的原始判票')
+            else:
+                require(isinstance(ballots, dict) and ballots.keys() <= set(record['judges'])
+                        and grade['judge'] in ballots and len(ballots) >= (2 if record['high_impact'] else 1),
+                        '历史试答原票不足或与登记名单不符')
             for judge, ref in ballots.items():
                 vote = read(file_for(ref, '试答原始判票'))
                 require(vote['judge'] == judge and all(vote.get(k) == v for k, v in binding.items())
                         and not {'model', 'solver'}.intersection(vote), '试答原始判票身份或卷号错配')
                 verify_marks(vote, response, weights, caps, process)
+                votes.append(vote)
                 if any(vote[k] != grade[k] for k in ('hits', 'verdicts')):
                     comment(grade, 'adjudication')
+            if 'handoff' in upstream:
+                from blind_review import verify_votes
+                verify_votes(votes, grade, label='试答 ' + trial['run_id'],
+                             expected_ids=record['judges'],
+                             allowed=dispute_sources(record, upstream, response, trace_text))
+    if info['catalog']['source'] == API_SOURCE:
+        calls = verify_api_receipts(trials, info['catalog'], pilot['draw']['sha256'], file_for,
+                                    question_sha256=info['question_sha256'])
+    if tested is not None:
+        for trial, grade, response, votes in collected:
+            check_trial(trial, grade, response, calls[trial['run_id']])
+        crosscheck(record, [(grade, votes) for _, grade, _, votes in collected], tested)
     return True
 
 
@@ -256,6 +386,7 @@ def verify_marks(ballot, answer, weights, caps, process):
 
 def verify_grade(trial, grade, pending, weights, caps, process, file_for, record):
     verdicts, hits = grade['verdicts'], grade['hits']
+    content = ''
     require(isinstance(trial['recheck'], dict) and trial['recheck'].keys() == weights.keys(),
             '空白或占位字段，试答逐项复核与判据不对应')
     for rid in weights:
@@ -290,6 +421,7 @@ def verify_grade(trial, grade, pending, weights, caps, process, file_for, record
     for field in ('question_check', 'answer_check', 'rubric_check'):
         comment(trial, field)
     require(trial.get('issues') == [], '试答发现的问题尚未解决，应退回修订并重新试答')
+    return content
 
 
 if __name__ == '__main__':

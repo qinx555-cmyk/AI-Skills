@@ -14,7 +14,7 @@ from openpyxl.styles import Font
 SCRIPTS = Path(__file__).resolve().parents[1] / "ls-research-rubric" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from check_targeted_review import compare
-from template_1211 import check_workbook, new_workbook
+from template_1211 import check_workbook, new_workbook, validate_template
 
 
 HOME = "Rubrics说明"
@@ -100,6 +100,8 @@ class TestTemplate1211(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with closing(load_workbook(path, rich_text=True)) as book:
             self.assertEqual(book.sheetnames, [HOME, TASK])
+            self.assertIsNone(book[HOME].freeze_panes)
+            self.assertEqual(book[TASK].freeze_panes, "B12")
             self.assertEqual(book[HOME]["D19"].value, TASK)
             self.assertEqual(book[TASK]["B1"].value, TASK)
             self.assertEqual([book[TASK][c].value for c in ("J11", "K11")], ["qa_status", "review_notes"])
@@ -148,6 +150,28 @@ class TestTemplate1211(unittest.TestCase):
             ("B4", "N/A"), ("B4", "S02_靶点发现、验证和立项研究"), ("B6", "T2_方案设计"),
             ("F12", '["answer.md"]'), ("I12", "模板外风险"), ("I12", " "), ("A15", "L1"), ("H58", "旧来源"),
         ])
+
+    def test_preserve_pinned_layout_and_writing_notes(self):
+        old = self.changed(lambda h, t: setattr(h, "freeze_panes", "A4"))
+        validate_template(old, replay_pinned=True)
+        with self.assertRaises(ValueError):
+            validate_template(old)
+        with self.assertRaises(ValueError):
+            validate_template(self.changed(lambda h, t: setattr(h, "freeze_panes", "A5")),
+                              replay_pinned=True)
+        notes = " ".join(n for n in check_workbook(self.good) if "双引号" in n)
+        self.assertIn("D12", notes)
+        self.assertNotIn("D13", notes)
+
+    def test_scope_and_professional_wording(self):
+        for field, value in (("D12", "给出“代号 X7。"), ("D12", "给出”X7“。"),
+                             ("D12", "给出“ ”。"), ("B9", "限所给样表的甲产品一行。"),
+                             ("E12", "说明甲产品代号为 X7。")):
+            with self.subTest(field=field, value=value):
+                path = self.changed(lambda h, t: t.__setitem__(field, value))
+                with self.assertRaisesRegex(ValueError, field):
+                    check_workbook(path)
+        check_workbook(self.changed(lambda h, t: t.__setitem__("D12", "说明“甲产品代号为 X7”。同义改写可接受。")))
 
     def test_risks_and_zero_k(self):
         # 被修改的风险无需在当前题命中，未使用的类型和封顶线也受保护。
@@ -360,6 +384,7 @@ class TestTemplate1211(unittest.TestCase):
             ("固定行行高", lambda h, t: setattr(h.row_dimensions[12], "height", 110)),
             ("隐藏列", lambda h, t: setattr(t.column_dimensions["K"], "hidden", True)),
             ("隐藏行", lambda h, t: setattr(t.row_dimensions[12], "hidden", True)),
+            ("首页冻结", lambda h, t: setattr(h, "freeze_panes", "A4")),
             ("冻结位置", lambda h, t: setattr(t, "freeze_panes", "A12")),
             ("工作表顺序", lambda h, t: t.parent.move_sheet(t, -1)),
             ("额外工作表", lambda h, t: t.parent.create_sheet("底稿")),
