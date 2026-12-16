@@ -7,12 +7,14 @@ python3 -B tests/bench_loop_checks.py [--skills 项目规则根目录]
 """
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,11 +32,15 @@ down = skills / 'ls-research-rubric' / 'scripts'
 sys.path.insert(0, str(down))
 import audit_1211 as template
 from evidence_trace import digest, review_basis
-from model_pilot import ticket, draw
+from model_pilot import ticket, draw, text_hash
+from pilot_pool import API_SOURCE
+from pilot_research import policy, CombinedProvider
+import pilot_mcp, pilot_pharma
+from fair_review import VARIANTS
 from template_1211 import new_workbook
 
 TASK = 'SYNTHETIC'
-Q = '抄录甲和乙的颜色。'
+Q = '样表中甲为红，乙为绿。抄录甲和乙的颜色。'
 A = '甲为红，乙为绿。'
 RID = ['A1', 'K1', 'L1', 'L2', 'L3']
 
@@ -96,6 +102,7 @@ def review_record(root, obj, **changes):
                    rebuttal='两份样表与答复逐一核对，未发现对调', issues=[],
                    requirements={'Q0': '甲', 'Q1': '乙'},
                    claims={key: claim['quote'] for key, claim in obj['claims'].items()})
+    receipt['scope_check'] = '已查样表任务及其明确要求'
     receipt['basis_sha256'] = review_basis(obj)
     receipt.update(changes)
     path = root / info['evidence']
@@ -118,13 +125,89 @@ def trace_artifact(root, record, filename, run_id, submission_sha256, called):
                 decisions={'K1': decision}, **{key: submission_sha256})
 
 
+def attach_fairness(r, dual):
+    r['review'].update(fairness_check='同义改写不失分', pilot_check='逐项检查原色和遗漏')
+    def positive(edit, text):
+        return dict(edit=edit, submission=text, evidence='仅用于测试的同义变体', expected='11111',
+                    actual='11111', hits=[], expected_hits=[], final=1)
+    pair = dict(kind='paraphrase', reason='同一组颜色加简短说明',
+                base=positive('描述', A), variant=positive('改述', '对应记录为' + A))
+    r['fairness'] = dict(cases={'a':pair}, rows={}, handoff_check='核实抄录能力、颜色归属和最短回答')
+    for rid in (['A1','A2'] if dual else ['A1']):
+        wrong = (next(x['severe'] for x in r['hazards'].values() if x['id'] == rid) if dual else
+                 dict(r['checks'][rid]['negative'], edit='错误颜色', submission='甲为紫，乙为黑。'))
+        r['fairness']['rows'][rid] = dict(basis='分别查甲和乙颜色', tests=dict(paraphrase='a'),
+            skip={k:'仅复述样表，未设其他适用场景' for k in VARIANTS - {'paraphrase'}}, wrong=deepcopy(wrong))
+
+
+def synthetic_policy():
+    routes = {k:k for k in pilot_pharma.SPECS}
+    return policy(CombinedProvider(pilot_mcp.Provider(None, routes, '0'*64)))
+
+
+def attach_controls(root, r, dual):
+    ids = ['A1', 'A2', *RID[2:]] if dual else RID
+    binding = dict(task_id=TASK, revision=r['revision'], rubric_sha256=r['review']['rubric_sha256'],
+                   conditions_sha256=text_hash(r['conditions']))
+    controls = [r['fairness']['cases']['a']['base']] + [row['wrong'] for row in r['fairness']['rows'].values()]
+    cases, trials = {}, []
+    for i, case in enumerate(controls):
+        sid = f'S{i+90}'
+        sub = root / f'{sid}.txt'
+        sub.write_text(case['submission'], encoding='utf-8')
+        cases[sid] = dict(submission_sha256=sha(sub), kind='negative' if i else 'positive',
+                          verdicts=dict(zip(ids, map(int, case['expected']))), hits=case['expected_hits'])
+        trials.append(dict(submission_id=sid, submission=dict(path=sub.name, sha256=sha(sub)), ballots={}))
+    preset = root/'controls.json'
+    put(preset, dict(**binding, cases=cases, ai_judges=r['judges']), False)
+    r['judge_plan'] = dict(calibration=dict(path=preset.name, sha256=sha(preset)), ai_judges=r['judges'],
+                           trials=trials, process=[] if dual else ['K1'],
+                           weights=dict.fromkeys(ids, 5) if dual else dict(zip(ids, [5,3,1,1,1])),
+                           caps={'A1':0.6, 'A2':0.5} if dual else {})
+    for i, trial in enumerate(trials):
+        sid = trial['submission_id']
+        for judge in r['judges']:
+            path = root / (f'{sid}-{judge}.json' if i else r['ballots'][judge])
+            put(path, dict(**binding, judge=judge, blind=True, calibration_sha256=sha(preset),
+                           submission_id=sid, submission_sha256=trial['submission']['sha256'],
+                           verdicts=cases[sid]['verdicts'], hits=controls[i].get('hit_quotes', {}),
+                           reasons={rid:'测试样表逐项核对 '+rid for rid in ids}), False)
+            trial['ballots'][judge] = dict(path=path.name, sha256=sha(path))
+    r['ballot_sha256'] = {j:sha(root/f) for j, f in r['ballots'].items()}
+
+
+def fake_call(root, grade):
+    # 仅在临时目录做离线协议测试，使用假模型标识和占位调用，不访问平台。
+    name, run_id = grade['model'], grade['run_id']
+    path = root / f'stub-{run_id}-{name}.json'
+    turn = dict(response_id=run_id, returned_model=name, finish_reason='stop', calls=[])
+    call = dict(turn, rounds=[turn], schema='v3', started_at='test', finished_at='test',
+                binding=dict(source=API_SOURCE, input_sha256=text_hash(Q), max_tokens=512, retrieval=synthetic_policy()),
+                model=name, run_id=run_id, draw_sha256=grade['draw_sha256'], status='received',
+                submission_sha256=grade['submission_sha256'])
+    put(path, call, seal=False)
+    return dict(path=path.name, sha256=sha(path))
+
+
+def synthetic_row(flags):
+    return dict(signals=flags, flags=[], finding='测试资料中题意明确', consistency='表达均完整，无矛盾',
+                independence='两种颜色各对应一个对象', support='题卷对象正确', against='颜色与表格错配',
+                decision='核对各题原文后保留有效项', outcome='confirmed', question='题意明确是抄录',
+                answer='样表可对应', rubric='错色不通过', judge='逐票检查对象', tools='无需联网',
+                control='paraphrase', risk_check='明确虚构观察值', adjudication='核对三票原件')
+
+
 def attach_pilot(root, r, total, dual=False):
     """软件测试输入。明确标记模拟运行，不作为真实试答签审。"""
     pool = ['stub-A', 'stub-B', 'stub-C'] if dual else ['stub-A', 'stub-B', 'stub-C', 'stub-D']
-    catalog = dict(source='approved-model-platform',
+    attach_fairness(r, dual)
+    attach_controls(root, r, dual)
+    coverage = {key: dict(quote=Q, source='合成样表', channel='prompt', basis='本地测试题面')
+                for key in r['requirements']}
+    catalog = dict(source=API_SOURCE, retrieval=synthetic_policy(),
                    models=[dict(id=m, name=m, vendor='synthetic') for m in pool])
     info = ticket(TASK, r['revision'], Q, r['review']['answer_sha256'],
-                  r['review']['rubric_sha256'], r['conditions'], pool, catalog=catalog)
+                  r['review']['rubric_sha256'], r['conditions'], pool, catalog=catalog, coverage=coverage)
     pick = draw(info)
     selected = pick['selected']
     if not (len(selected) == len(set(selected)) == 3 and set(selected) <= set(info['models'])):
@@ -132,7 +215,8 @@ def attach_pilot(root, r, total, dual=False):
     fn = root / 'draw.json'
     put(fn, pick, seal=False)
     trials = []
-    r['pilot'] = dict(draw=dict(path=fn.name, sha256=sha(fn)), trials=trials,
+    r['pilot'] = dict(coverage=coverage, crosscheck={}, issues=[], draw=dict(path=fn.name, sha256=sha(fn)), trials=trials,
+                      difficulty_check='逐卷排除检索干扰，核对对象与颜色的归属',
                       extra_claims_check='三卷逐句回查，除两项错色外无新增主张',
                       comparison='三卷均抄错两种颜色，已逐卷核对原表，题面和判分依据一致')
     for i, model in enumerate(selected, 1):
@@ -148,23 +232,34 @@ def attach_pilot(root, r, total, dual=False):
         else:
             grade.update(raw=None, total=total, final=None, pending_reason='无该卷平台调用记录')
             grade['verdicts'].update(A1=0, K1='?')
-        # 每卷单独保存两份匿名初判。与汇总判卷按批次和原卷摘要核对。
+        # 每卷单独保存三份匿名初判。与汇总判卷按批次和原卷摘要核对。
         votes = {}
         for judge in r['judges']:
             vote = {key: val for key, val in grade.items()
                     if key in {'run_id','submission_sha256','draw_sha256','verdicts','hits','reasons','pending_reason'}}
             vote['judge'] = judge
+            vote['blind'] = True
             original = root / f'pilot-vote-{i}-{judge}.json'
             put(original, vote, seal=False)
             votes[judge] = dict(path=original.name, sha256=sha(original))
         ballot = root / f'pilot-grade-{i}.json'
         put(ballot, grade, seal=False)
-        trials.append(dict(model=model, ballots=votes, solver=f'pilot-stub-{i}', isolated=True, run_id=grade['run_id'],
+        trials.append(dict(model=model, api_call=fake_call(root, grade), environment_check='合成卷未检索',
+                           dependency_check='分别抄错不同颜色',
+                           losses={k:dict(cause='A', evidence=grade['hits'].get(k, '甲为蓝'), reason='与原色不符')
+                                   for k,v in grade['verdicts'].items() if v == 0}, ballots=votes, solver=f'pilot-stub-{i}', isolated=True, run_id=grade['run_id'],
                            source=catalog['source'], submission=dict(path=sub.name, sha256=sha(sub)),
                            grade=dict(path=ballot.name, sha256=sha(ballot)),
                            recheck={rid: '独立复核 '+rid for rid in r['checks']},
                            question_check='各要求明示', answer_check='颜色已对照',
                            rubric_check='错答被判失分，无新增条件', issues=[]))
+
+
+    for rid, bit in grade['verdicts'].items():
+        flags = [] if bit == '?' else ['all_pass'] if bit else ['all_fail']
+        if rid in grade['hits']:
+            flags += ['multiple', 'cap']
+        r['pilot']['crosscheck'][rid] = synthetic_row(flags)
 
 
 def pilot_probes(root, record, release):
@@ -199,10 +294,10 @@ def pilot_probes(root, record, release):
     x = deepcopy(record)
     t = x['pilot']['trials'][0]
     t['ballots'].pop('judge2')
-    release('P-single-vote', x, '两份独立原始判票')
+    release('P-two-votes', x, '3 个独立 AI Judge')
     x['high_impact'] = False
     t.pop('ballots')
-    release('P-normal-grade', x)
+    release('P-normal-grade', x, '3 个独立 AI Judge')
     x = deepcopy(record)
     t = x['pilot']['trials'][0]
     t['ballots']['judge2'] = t['ballots']['judge1']
@@ -220,6 +315,11 @@ def pilot_probes(root, record, release):
     grade = read_ballot(t)
     grade.update(adjudication='模拟裁决，核对答卷可辨认对象，保留 L1')
     change_ballot(t, grade)
+    release('P-majority-alone', x, '争议裁决')
+    grade['disputes'] = dict(L1=dict(source='submission', excerpt='甲为蓝', decision=1,
+                                      reason='答卷逐一指明对象，不存在指代不明'))
+    change_ballot(t, grade)
+    x['pilot']['crosscheck']['L1']['signals'].append('dispute')
     release('P-vote-resolved', x)
     grade['reasons']['old-id'] = '遗留旧版'
     change_ballot(t, grade)
@@ -253,6 +353,7 @@ def pilot_probes(root, record, release):
         grade = read_ballot(trial)
         grade['model'] = trial['model'] = replacement
         change_ballot(trial, grade)
+        trial['api_call'] = fake_call(root, grade)
         report_failure('P-reserve-OK')
         for key, value, reason in [('kind', 'low_score', '未收到答卷'),
                                    ('no_response', False, '未收到答卷'),
@@ -295,6 +396,12 @@ def pilot_probes(root, record, release):
         release('P-'+label, x, reason)
     x = deepcopy(record)
     x['revision'] = 'v2'
+    release('P-stale-calibration', x, '预设正反例与题号、版本')
+    x = deepcopy(record)
+    old_draw = json.loads((root/'draw.json').read_text(encoding='utf-8'))
+    old_draw['revision'] = 'old'
+    put(root/'stale-draw.json', old_draw, False)
+    x['pilot']['draw'] = dict(path='stale-draw.json', sha256=sha(root/'stale-draw.json'))
     release('P-stale', x, '试答抽签与候选版')
     x = deepcopy(record)
     x['pilot']['trials'][-1]['submission']['sha256'] = '0'*64
@@ -327,9 +434,14 @@ def pilot_probes(root, record, release):
             ballot = read_ballot(t)
             ballot.update(raw=3, final=3/ballot['total'], adjudication='模拟补齐证据，确认未执行')
             ballot['verdicts']['K1'] = 0
+            ballot['disputes'] = dict(K1=dict(source='trace', excerpt='"calls": []', decision=0,
+                                               reason='完整执行记录中无指定的查表调用'))
             change_ballot(t, ballot)
             t['trace'] = trace_artifact(root, x, f'pilot-trace-{i}.json', t['run_id'],
                                         t['submission']['sha256'], False)
+            t['losses']['K1'] = dict(cause='B', reason='完整记录未加载', evidence='执行轨迹')
+        x['pilot']['crosscheck']['A1']['signals'].append('multiple')
+        x['pilot']['crosscheck']['K1'] = synthetic_row(['all_fail','multiple','dispute'])
         release('P-low-but-valid', x, score='正式分待核')
         bad = deepcopy(x)
         bad['pilot']['trials'][0]['trace']['decisions']['K1']['pass'] = True
@@ -381,9 +493,11 @@ def attach_boundaries(r, dual):
 
 
 def fixtures(root):
-    for file in ['vote-1.md', 'vote-2.md']:
-        (root / file).write_text('Synthetic record for software tests only: ' + file, encoding='utf-8')
     a = dict(task_id=TASK, authors=['draft'], revision='synthetic-1', question=Q, mode='direct',
+             handoff=dict(schema='bench-handoff-v1', original=Q, ability='按对象转录记录',
+                          difficulty_source='核对颜色归属', materials='合成甲乙颜色表',
+                          mode='prompt', retrieval='combined', minimum_answer=A,
+                          minimum_by_need=dict(Q0='甲为红', Q1='乙为绿')),
              cutoff='2026-01-01', issues=[], sources={}, evidence={}, claims={}, requirements={},
              review=dict(reviewer='up-review', approved=True, evidence='up-review.json',
                          sha256=write_answer(root, Q, A)))
@@ -400,7 +514,10 @@ def fixtures(root):
                                  capture=cap.name, sha256=sha(cap))
         a['claims'][claim] = dict(quote=text, source=source, boundary='样表', verified=True,
                                   numeric=False, evidence_ids=[ev], decision='完全支持', reason='直接抄录')
+        a['claims'][claim]['role'] = 'explicit'
         a['requirements'][f'Q{i}'] = [claim]
+        a.setdefault('openness', {})[f'Q{i}'] = dict(access='合成样表已提供', alternatives=[],
+                                                       exclusive='仅抄录样表唯一颜色，允许等义表达')
     review_record(root, a)
     put(root / 'up.json', a)
 
@@ -415,10 +532,10 @@ def fixtures(root):
     t['B2'], t['B3'] = '合成样表的颜色核对', Q
     t['B4'] = 'S01_市场与情报分析、管线监测和证据综合'
     t['B5'], t['B6'] = 'test-lookup', 'T1_信息综合'
-    t['B8'], t['B9'] = '仅据甲乙样表回答', '列出对象及对应的颜色'
+    t['B8'], t['B9'] = '仅据甲乙样表回答', A
     r = dict(task_id=TASK, revision='synthetic-1', issues=[], authors=['builder'],
-             judges=['judge1', 'judge2'], high_impact=True,
-             ballots={'judge1': 'vote-1.md', 'judge2': 'vote-2.md'},
+             judges=['judge1', 'judge2', 'judge3'], high_impact=True,
+             ballots={'judge1': 'vote-1.md', 'judge2': 'vote-2.md', 'judge3':'vote-3.md'},
              upstream_review='up.json', upstream_sha256=sha(root / 'up.json'),
              scope='design', trace_basis='真实执行轨迹未提供', gold='1?111',
              gold_evidence='synthetic', checks={}, requirements={'Q0': ['A1'], 'Q1': ['A1']},
@@ -426,9 +543,11 @@ def fixtures(root):
              reasoning=dict(plan='抄录', excluded={f'R{i:02}': '仅抄录颜色' for i in range(1, 13)},
                             scenarios={}, tests={}, no_inference_reason='纯转录'),
              review=dict(reviewer='final', approved=True, answer_sha256=sha(root / 'answer.md'),
+                         scope_outline={f'Q{j}': dict(scope='仅据甲乙样表回答', outline=part,
+                                                    claim_ids=[f'C{j}'], reason='按合成样表核对' + part)
+                                        for j, part in enumerate(A.rstrip('。').split('，'))},
                          artifact_check='test', content_check='test', risk_check='test',
                          replay='test', reasoning_check='test'))
-    r['ballot_sha256'] = {j: sha(root / f) for j, f in r['ballots'].items()}
     for i, rid in enumerate(RID):
         mod = rid[0]
         title = template.L_TITLES[i - 2] if i >= 2 else ('对象与颜色' if mod == 'A' else '调用查表工具')
@@ -550,6 +669,8 @@ def extra_answers(root, a, answer):
         obj = deepcopy(a)
         obj['question'] = '按原表算甲组的百分比并抄录乙组颜色。'
         body = f'甲组{result}%，乙为绿。'
+        obj['handoff'].update(original=obj['question'], minimum_answer=body,
+                              minimum_by_need=dict(Q0=f'甲组{result}%', Q1='乙为绿'))
         obj['review']['sha256'] = write_answer(root, obj['question'], body)
         cap = root / 'number.txt'
         cap.write_text(raw, encoding='utf-8')
@@ -590,19 +711,60 @@ def extra_answers(root, a, answer):
 
     x = deepcopy(a)
     x['review']['sha256'] = write_answer(root, x['question'], A)
-    writers = ['author-a', 'author-b', 'author-c']
+    writers = ['author-' + letter for letter in 'abcdef']
     drafts = {}
-    for writer, text in zip(writers, (A, '乙绿，甲红。', '甲为蓝，乙为绿。')):
+    answers = [A, '乙绿，甲红。', '甲为蓝，乙为绿。', '甲红乙绿。', '甲是红，乙是绿。', '甲为红色，乙为绿色。']
+    for writer, text in zip(writers, answers):
         path = root / (writer + '.md')
         path.write_text('模拟稿 ' + writer + '\n' + text, encoding='utf-8')
         drafts[writer] = dict(path=path.name, sha256=sha(path))
-    x.update(mode='synthesis', authors=writers + ['judge'], production=dict(drafts=drafts, judge='judge'))
+    specialists = {'C1': '复核全部行名', 'C2': '核实甲行的原值', 'C3': '排查两行错置'}
+    x.update(mode='synthesis', authors=writers + ['judge'] + list(specialists),
+             production=dict(drafts=drafts, judge='judge'))
     ruling = dict(task_id=x['task_id'], revision=x['revision'], judge='judge',
                   draft_sha256={w: d['sha256'] for w, d in drafts.items()},
                   claims={'C0': dict(action='修正', reason='逐字复核甲行，排除蓝色', evidence_ids=['E0']),
-                          'C1': dict(action='保留', reason='乙行所记与三稿一致', evidence_ids=['E1'])},
+                          'C1': dict(action='保留', reason='乙行所记与六稿一致', evidence_ids=['E1'])},
                   disputes={'D0': dict(writer='author-c', quote='甲为蓝', action='修正', claim_id='C0',
                                        reason='表 S0 甲行原文为红，排除蓝色', evidence_ids=['E0'])})
+
+    def bind_synthesis():
+        prod = x['production']
+        prod['research'] = {}
+        steps = ('抄录两行颜色', '分别核对甲乙', '先定位行再对色', '对象为甲乙',
+                 '通读样表', '按行取值', '区分两行颜色', '交叉核对行名', '范围仅本表',
+                 '检验甲乙交换', '确认没有漏行', '逐字回读两处')
+        for role, (writer, ref) in zip(('A1', 'A2', 'A3', 'B1', 'B2', 'B3'), prod['drafts'].items()):
+            text = (root / ref['path']).read_text(encoding='utf-8').splitlines()[-1]
+            prod['research'][writer] = dict(role=role, coverage=dict(Q0=text, Q1=text),
+                                            trace=[dict(tool='样表', query='甲、乙行', result=text)])
+            if role.startswith('B'):
+                prod['research'][writer]['steps'] = {f'S{i:02d}': v for i, v in enumerate(steps, 1)}
+        base = dict(task_id=x['task_id'], revision=x['revision'])
+        initial = dict(**base, judge='judge', question=x['question'], cutoff=x['cutoff'],
+                       draft_sha256=ruling['draft_sha256'], answer=A, conditions='只读两行样表',
+                       matrix={q: dict(baseline='核对' + name + '行是否错位', assessment='回查表内' + name + '行')
+                               for q, name in [('Q0', '甲'), ('Q1', '乙')]}, tasks={})
+        prod['supplements'] = {}
+        ruling['supplements'] = {}
+        for slot, focus in specialists.items():
+            brief = '请在样表中' + focus
+            initial['tasks'][slot] = dict(writer=slot, focus=focus, brief=brief, risk='可能错行',
+                                           requirements=['Q0', 'Q1'])
+            report = dict(**base, slot=slot, writer=slot, brief=brief, limits='只核对本表',
+                          trace=[dict(tool='样表', query=focus, result='按行复阅甲红乙绿')],
+                          findings={'F1': focus + '后未发现新增差异'})
+            path = root / (slot + '.json')
+            put(path, report, seal=False)
+            prod['supplements'][slot] = dict(path=path.name, sha256=sha(path))
+            ruling['supplements'][slot] = dict(report_sha256=sha(path),
+                    decisions={'F1': dict(action='维持', reason=focus + '后原文仍支持两项颜色')})
+        path = root / 'initial.json'
+        put(path, initial, seal=False)
+        prod['initial'] = dict(path=path.name, sha256=sha(path))
+        ruling.update(initial_sha256=sha(path), answer_sha256=x['review']['sha256'])
+
+    bind_synthesis()
 
     def adjudicate(record, disputed=True):
         # 每次重新绑定全部摘要。错误必须由裁决结构本身检出。
@@ -614,6 +776,7 @@ def extra_answers(root, a, answer):
         y = deepcopy(x)
         y['production']['ruling'] = dict(path=path.name, sha256=sha(path))
         review_record(root, y, counter_search='独立核对两个来源，均无更正',
+                      workflow_check='逐一复核六份原稿、三项不同任务和原始报告',
                       disputes={'D0': '甲为蓝'} if disputed else {})
         return y
 
@@ -621,7 +784,7 @@ def extra_answers(root, a, answer):
     answer('S-OK', x)
     y = deepcopy(x)
     y['production']['drafts'].pop('author-b')
-    answer('S-missing', y, reject='三份独立')
+    answer('S-missing', y, reject='六份独立')
     y = deepcopy(x)
     y['production']['drafts']['author-b'] = y['production']['drafts']['author-a']
     answer('S-repeat', y, reject='共用同一文件|重复')
@@ -630,7 +793,7 @@ def extra_answers(root, a, answer):
     answer('S-copy-spacing', adjudicate('  ' + draft + '\n'), reject='内容为空或重复')
     answer('S-wrapper', adjudicate({'draft': draft}), reject='裁决与题号')
     for label, keys, value, reject in [
-        ('draft', ('draft_sha256', 'author-b'), '0' * 64, '三稿摘要'),
+        ('draft', ('draft_sha256', 'author-b'), '0' * 64, '原稿摘要'),
         ('missing', ('claims',), {}, '逐项覆盖'),
         ('omitted', ('disputes',), {}, '争议清单'),
         ('quote', ('disputes', 'D0', 'writer'), 'author-a', '争议与原稿'),
@@ -644,14 +807,83 @@ def extra_answers(root, a, answer):
             parent = parent[key]
         parent[keys[-1]] = value
         answer('S-ruling-' + label, adjudicate(change), reject=reject)
+    for label, key, change, reject in [
+        ('stale-initial', 'initial_sha256', '0' * 64, '绑定初裁'),
+        ('stale-answer', 'answer_sha256', '0' * 64, '绑定初裁'),
+        ('missing-reports', 'supplements', {}, '覆盖三份专项'),
+    ]:
+        record = deepcopy(ruling)
+        record[key] = change
+        answer('S-' + label, adjudicate(record), reject=reject)
+    for label, change, reject in [
+        ('no-decision', dict(decisions={}), '逐项处置'),
+        ('stale-report', dict(report_sha256='0' * 64), '未绑定专项'),
+        ('no-claim', dict(decisions={'F1': dict(action='修正', reason='查阅原表')}), '关联定稿主张'),
+    ]:
+        record = deepcopy(ruling)
+        record['supplements']['C2'].update(change)
+        answer('S-' + label, adjudicate(record), reject=reject)
+    record = deepcopy(ruling)
+    record['supplements']['C2']['decisions']['F1'].update(action='修正', claim_ids=['C0'])
+    answer('S-adopt', adjudicate(record))
+    x = adjudicate(ruling)
+    for label, change, reject in [
+        ('role', lambda p: p['research']['author-a'].update(role='B1'), '六个作答席位|十二步'),
+        ('free', lambda p: p['research']['author-a'].update(steps={}), '自由组'),
+        ('step', lambda p: p['research']['author-d']['steps'].pop('S10'), '十二步'),
+        ('stamp', lambda p: p['research']['author-e']['steps'].update(S11='已完成'), '实质产物'),
+        ('trace', lambda p: p['research']['author-c'].update(trace=[]), '实际查证'),
+        ('coverage', lambda p: p['research']['author-b']['coverage'].pop('Q1'), '逐问覆盖'),
+        ('foreign', lambda p: p['research']['author-b']['coverage'].update(Q0='甲为蓝'), '本稿对应原句'),
+        ('no-initial', lambda p: p.pop('initial'), '缺少初裁记录'),
+        ('missing-C', lambda p: p['supplements'].pop('C3'), '三份独立专项'),
+        ('reuse-C', lambda p: p['supplements'].update(C2=p['supplements']['C1']), '共用同一文件'),
+        ('tamper-C', lambda p: p['supplements']['C1'].update(sha256='f' * 64), '摘要不符'),
+    ]:
+        y = deepcopy(x)
+        change(y['production'])
+        answer('S-' + label, y, reject=reject)
+    for label, change, reject in [
+        ('wrong-challenger', dict(challenger='C2'), '制作、找错和终审'),
+        ('no-review', dict(workflow_check='已完成'), '终审须实查'),
+        ('no-counter', dict(counter_search='待核'), '占位字段'),
+    ]:
+        y = deepcopy(x)
+        review_record(root, y, **dict(dict(counter_search='反向查找更正记录', disputes={'D0': '甲为蓝'},
+                                           workflow_check='逐路核对各席位和补查方向'), **change))
+        answer('S-' + label, y, reject=reject)
+    for label, change, reject in [
+        ('writer', dict(writer='author-a'), '不能兼任'),
+        ('same-check', dict(focus=specialists['C1']), '任务不能重复'),
+        ('assignment', dict(brief='改查另一表'), '初裁派题不符'),
+        ('wrong-need', dict(requirements=['Q9']), '有效小问'),
+    ]:
+        path = root / 'initial.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['tasks']['C2'].update(change)
+        put(path, data, seal=False)
+        x['production']['initial']['sha256'] = ruling['initial_sha256'] = sha(path)
+        answer('S-' + label, adjudicate(ruling), reject=reject)
+        bind_synthesis()
     # 无争议时两边明确留空。更换第三稿并重新核验。
     path = root / 'author-c.md'
     path.write_text('模拟稿 author-c，应答为红甲和绿乙。', encoding='utf-8')
     x['production']['drafts']['author-c']['sha256'] = sha(path)
     ruling['draft_sha256']['author-c'] = sha(path)
-    ruling['claims']['C0'].update(action='保留', reason='重新核实三稿均与甲行吻合')
+    ruling['claims']['C0'].update(action='保留', reason='重新核实六稿均与甲行吻合')
     ruling['disputes'] = {}
+    bind_synthesis()
     answer('S-agree', adjudicate(ruling, disputed=False))
+
+
+@contextmanager
+def probe_dir(root, isolated=True):
+    """相互独立的故障注入不是同一缺陷的连续修订。隔离副本，保留正式脚本的全部检查。"""
+    if not isolated:
+        yield root
+        return
+    with TemporaryDirectory(prefix='bench-fault-') as tmp:
+        yield shutil.copytree(root, Path(tmp) / 'case', ignore=shutil.ignore_patterns('.bench-local'))
 
 
 def run(root):
@@ -663,8 +895,9 @@ def run(root):
     freeze_pat = r'冻结标识\s*([a-f0-9]{64})'
 
     def probe(label, script, *args, reject=None, expect_score=None, affected=None):
-        cp = subprocess.run([sys.executable, '-B', str(script), *args], cwd=root,
-                            capture_output=True, text=True, timeout=60)
+        with probe_dir(root, reject is not None) as folder:
+            cp = subprocess.run([sys.executable, '-B', str(script), *args], cwd=folder,
+                                capture_output=True, text=True, timeout=60)
         if cp.returncode not in (0, 1) or 'Traceback' in cp.stderr:
             raise RuntimeError(f'{label} 环境或接口异常 {cp.stderr[-300:]}')
         if cp.returncode:
@@ -713,6 +946,20 @@ def run(root):
 
     # 先跑通正常路径再测故障。C、D、R、X 沿用首轮审查的编号。
     answer('C0', deepcopy(a))
+    x = deepcopy(a)
+    linked = A + '\n[S0](https://example.invalid/row-1)'
+    x['sources']['S0']['url'] = 'https://example.invalid/row-1'
+    x['review']['sha256'] = write_answer(root, Q, linked)
+    review_record(root, x)
+    answer('C0-missing-link-check', x, linked, 'source_checks')
+    review_record(root, x, source_checks={'S0': dict(checked='2026-01-01', evidence_ids=['E0'],
+                                                      finding='合成样表第一行，甲为红')})
+    answer('C0-reviewed-link', x, linked)
+    review_record(root, a)
+    answer('C0-reset', a)
+    missing = deepcopy(r)
+    del missing['review']['scope_outline']['Q1']
+    release('C0-missing-outline', missing, 'scope_outline')
     base = release('C1', r, score='正式分待核')
     match = re.search(freeze_pat, base)
     impact('C2')
@@ -774,7 +1021,7 @@ def run(root):
     (root / 'swapped.md').write_text('another test', encoding='utf-8')
     y['ballots']['judge1'] = 'swapped.md'
     y['ballot_sha256']['judge1'] = sha(root / 'swapped.md')
-    release('F-replaced-original-vote', y, '冻结清单与当前版本', frozen)
+    release('F-replaced-original-vote', y, '盲判原票与登记不符|冻结清单与当前版本', frozen)
     y = deepcopy(x)
     y['pilot']['trials'][0].pop('source')
     release('F-deleted-source', y, '试答来源', frozen)
@@ -798,7 +1045,7 @@ def run(root):
     y['pilot']['draw'] = dict(path='unsigned-draw.json', sha256=sha(root / 'unsigned-draw.json'))
     for t in y['pilot']['trials']:
         t.pop('source')
-    release('F-legacy-injection', y, '平台.*目录', frozen)
+    release('F-legacy-injection', y, '平台.*目录|平台.*目录', frozen)
     impact('F-missing', '冻结标识')
     release('K-unfrozen', x, 'expect-freeze')
     y = deepcopy(x)
@@ -916,9 +1163,17 @@ def run(root):
     y['upstream_sha256'] = sha(root / 'up.json')
     for links in y['checks']['A1']['links'].values():
         links[1]['claim_ids'] = ['C9']
+    release('X1-outdated-outline', y, 'Q1 B9')
+    y['review']['scope_outline']['Q1']['claim_ids'] = ['C9']
     release('X1-rebound', y, score='正式分待核')
     impact('X1-recovered')
     extra_answers(root, a, answer)
+    # S-agree 留下六稿、初裁、三份报告及已重签的终审，检查评分侧实际接收。
+    six = deepcopy(r)
+    six['upstream_sha256'] = sha(root / 'up.json')
+    release('S-downstream', six, score='正式分待核')
+    six['judges'][0] = 'C2'
+    release('S-supplement-voter', six, '上游作者不能参与评分盲判')
 
     # 第二套表不沿用先前的冻结标识。联合风险时必须取两个封顶中的较低值。
     a, r = fixtures(root)

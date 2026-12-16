@@ -2,7 +2,7 @@
 
 python3 -B tests/check_boundary_cases.py
 python3 -B tests/check_boundary_cases.py --skills <变更前的规则根目录> --baseline
-python3 -B tests/check_boundary_cases.py --audit-regressions --compare-with <同一来源协议的旧版规则根目录>
+python3 -B tests/check_boundary_cases.py --audit-regressions --compare-with <12月14日规则根目录>
 两次使用同一份测试生成器。旧版预期不读取新增的边界记录，新版须拒绝指定故障。
 """
 import argparse
@@ -29,8 +29,8 @@ def decision(edit, answer, passed):
 
 def make_paths(root, unknown):
     """沿用原来的 A1/K1/L1/L2/L3 分值，改写颜色题及对应证据，保留合成试答标识。"""
-    question = ('仅据样表回答甲和乙的实测颜色，未披露时说明。' if unknown
-                else '从甲和乙中任选至少一项，写明对象与颜色，资料编号可省略。')
+    question = ('样表中甲计划测色，尚未披露实测颜色，乙为绿。仅据样表回答甲和乙的实测颜色，未披露时说明。'
+                if unknown else '样表中甲为红，乙为绿。从甲和乙中任选至少一项，写明对象与颜色，资料编号可省略。')
     first = '甲未披露实测颜色' if unknown else '甲为红'
     answer = first + '，乙为绿。'
     with patch.object(fx, 'Q', question), patch.object(fx, 'A', answer):
@@ -41,6 +41,7 @@ def make_paths(root, unknown):
             path.write_text(fact, encoding='utf-8')
             upstream['evidence']['E0'].update(excerpt=fact, fact=fact, sha256=fx.sha(path))
             upstream['claims']['C0']['quote'] = first
+            upstream['handoff']['minimum_by_need']['Q0'] = first
             fx.review_record(root, upstream, challenge='区分甲的测色计划和乙的实测结果',
                              rebuttal='核实样表仅公布了乙的实测结果')
             fx.put(root / 'up.json', upstream)
@@ -238,9 +239,10 @@ def main():
                         failures += 1
                     old_good += int(accepted_before and not error)
                     old_missed += int(accepted_before and bool(error))
-                cp = subprocess.run([sys.executable, '-B', str(checker), 'down.json',
-                                     'answer.md', 'table.xlsx'], cwd=root,
-                                    capture_output=True, text=True, timeout=60)
+                with fx.probe_dir(root, bool(error)) as folder:
+                    cp = subprocess.run([sys.executable, '-B', str(checker), 'down.json',
+                                         'answer.md', 'table.xlsx'], cwd=folder,
+                                        capture_output=True, text=True, timeout=60)
                 accepted = cp.returncode == 0 and '验收记录校验通过' in cp.stdout
                 rejected = cp.returncode == 1 and 'Traceback' not in cp.stderr and bool(
                     error and re.search(error, cp.stderr))
