@@ -178,7 +178,7 @@ class LoopTests(unittest.TestCase):
             for v in ('v1', 'v2'):
                 (workspace/v).mkdir(parents=True)
             def gate(v, issues):
-                return loop.Gate(workspace/v, 'question', 'T', v, [], {'issues':issues}, ['R'], '原问')
+                return loop.Gate(workspace/v, 'question', fx.TASK, v, [], {'issues':issues}, ['R'], '原问')
             with self.assertRaisesRegex(ValueError, '退回'):
                 gate('v1', ['附加条件错误']).approve()
             with self.assertRaisesRegex(ValueError, '自动继承'):
@@ -186,12 +186,12 @@ class LoopTests(unittest.TestCase):
             path = next((workspace/'v2').glob('regression-*.json'))
             complete(path, 'R')
             gate('v2', []).approve()
-            loop.check_upstream(workspace/'v1', dict(task_id='T', question='原问'))
+            loop.check_upstream(workspace/'v1', dict(task_id=fx.TASK, question='原问'))
             with self.assertRaisesRegex(ValueError, '题面变动'):
-                loop.check_upstream(workspace/'v1', dict(task_id='T', question='题目已换'))
+                loop.check_upstream(workspace/'v1', dict(task_id=fx.TASK, question='题目已换'))
             path.unlink()
             with self.assertRaisesRegex(ValueError, '复验原件'):
-                loop.check_upstream(workspace/'v1', dict(task_id='T', question='原问'))
+                loop.check_upstream(workspace/'v1', dict(task_id=fx.TASK, question='原问'))
 
     def test_partial_review_still_preserves_other_reviewers_findings(self):
         q = qtests.TestQuestionReview()
@@ -201,7 +201,8 @@ class LoopTests(unittest.TestCase):
         q.save('science')
         (q.root/'science').rename(self.root/'science')
         self.cli(fx.up/'check_question.py', q.original, q.question, self.root,
-                 '--task', fx.TASK, '--author', 'maker', fail='intent 审题原件不可用')
+                 '--task', fx.TASK, '--identity', q.root/'task_identity.json', '--author', 'maker',
+                 fail='intent 审题原件不可用')
         cases = json.loads(self.manage('list', stage='question'))['defects']
         self.assertEqual(len(cases), 2)
         self.assertIn('科学审查已确认的缺陷', [item['failure'] for item in cases.values()])
@@ -210,17 +211,20 @@ class LoopTests(unittest.TestCase):
         q = qtests.TestQuestionReview()
         q.setUp()
         self.addCleanup(q.doCleanups)
-        # 使用同一临时工作区中的审题目录和台账。
+        # 审题与制答沿用同一份原问、题面及题号登记。
+        q.original.write_text(self.a['handoff']['original'], encoding='utf-8')
         q.question.write_text(fx.Q, encoding='utf-8')
         for role, item in q.records.items():
+            item['original_sha256'] = fx.sha(q.original)
             item['question_sha256'] = fx.sha(q.question)
             if role == 'intent':
-                for row in item['equivalence']:
-                    row['question_quote'] = '甲为红'
+                for row, quote in zip(item['equivalence'], ('甲为红', '乙为绿')):
+                    row.update(original_quote=quote, question_quote=quote, minimal_path='逐行抄录样表颜色',
+                               reverse_reason='原问和改写题均只需将颜色对应到该对象')
             q.save(role)
             (q.root/role).rename(self.root/role)
         args = (fx.up/'check_question.py', q.original, q.question, self.root,
-                '--task', fx.TASK, '--author', 'maker')
+                '--task', fx.TASK, '--identity', q.root/'task_identity.json', '--author', 'maker')
         path = self.root/'science/review.json'
         data = loop.read(path)
         data['checks']['可比性']['status'] = '退回'
@@ -287,16 +291,17 @@ class LoopTests(unittest.TestCase):
 
     def test_promote_only_general_rule(self):
         self.manage('report', '--revision', 'v1', '--reason', '私有案例甲乙颠倒')
-        self.assertFalse(json.loads(self.manage('list', task='other'))['defects'])
+        self.assertFalse(json.loads(self.manage('list', task=fx.OTHER_TASK))['defects'])
         self.answer('自动继承')
         f = complete(self.form(), 'up-review')
         self.answer()
         key = next(iter(f['defects']))
         self.manage('promote', '--id', key, '--rule', '检查对象和数值是否互换', '--reviewer', 'up-review')
-        other = self.manage('list', task='other')
+        other = self.manage('list', task=fx.OTHER_TASK)
         self.assertNotIn('私有案例', other)
         self.assertIn('检查对象和数值是否互换', other)
-        self.a['task_id'] = 'other'
+        self.a['task_id'] = fx.OTHER_TASK
+        self.a['task_identity'].update(serial='002', source='合成任务目录第2项')
         fx.review_record(self.root, self.a)
         self.answer('自动继承 1 项')
 

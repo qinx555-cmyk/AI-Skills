@@ -17,7 +17,7 @@
 
 ## 安装与调用
 
-把需要的完整 Skill 目录复制到所用 Agent 的技能目录。例如 Codex 的 `$CODEX_HOME/skills`（未设置时通常为 `~/.codex/skills`）。如有同名目录，先备份并比较，不要直接覆盖。出题和评分可分别使用。安装其中任意一个时，须把仓库根目录的 `loop_guard.py`、`delivery_checks.py` 和 `loop-guard.md` 一同放在技能文件夹的上一级，保留相对路径。
+把需要的完整 Skill 目录复制到所用 Agent 的技能目录。例如 Codex 的 `$CODEX_HOME/skills`（未设置时通常为 `~/.codex/skills`）。如有同名目录，先备份并比较，不要直接覆盖。出题和评分可分别使用。安装其中任意一个时，请将 [bench_shared](bench_shared/trace.md) 整个目录和根目录的 `task_identity.py`、`loop_guard.py`、`delivery_checks.py`、`loop-guard.md` 一并放在技能文件夹的上一级。完整流程需要两个 Skill 并列存放。
 
 ```text
 使用 $ai-project-engineering 帮我开发或修复这个项目，先核对实际入口、需求和模块边界。
@@ -31,16 +31,21 @@
 
 出题与评分可分别使用。需要完整流程时，先核实题面、标准答案和证据，再用定稿制定评分规则。评分目录内置 [1211 模板](ls-research-rubric/references/template-1211.md)。每行只要 I 列有风险类型，E 列就须写明[普通失分条件、风险触发条件和非触发例外](ls-research-rubric/references/risk-1211.md)。
 
+新题先按[题号规则](bench_shared/task-identity.md)核对登记来源。S01、S02 需要本地任务汇总表，仓库不含业务数据。出题与评分沿用同一题号，生成的考点编号从 `题号-C001` 依次递增。
+
+在仓库根目录可用 `python3 -B bench_shared/guide.py question` 查看审题规则。其他阶段可选 `answer`、`design`、`table`、`calibrate`、`pilot`、`release`。
+
 在仓库根目录用 Python 3.10+ 运行以下检查。
 
 ```bash
-python3 -m pip install openpyxl
+python3 -m pip install "openpyxl>=3.1"
 python3 -B -m unittest discover -s tests -p 'check_*.py'
 python3 -B tests/bench_loop_checks.py
 python3 -B tests/check_boundary_cases.py
+python3 -B tests/check_skill_examples.py
 ```
 
-这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-api` 标记新试答来源，保留 `approved-model-platform` 供旧记录核查，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。离线测试不需要密钥。联网试答须按试答说明另行配置两个已核验的服务和各自的密钥。
+这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-api` 标记新试答来源，保留 `approved-model-platform` 供旧记录核查，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。离线测试不需要密钥。联网试答须按[环境说明](ls-research-rubric/references/pilot-environment.md)另行配置两个已核验的服务和各自的密钥。
 
 ## 独立脚本
 

@@ -28,7 +28,7 @@ def decision(edit, answer, passed):
 
 
 def make_paths(root, unknown):
-    """沿用原来的 A1/K1/L1/L2/L3 分值，改写颜色题及对应证据，保留合成试答标识。"""
+    """沿用原表五个考点的分值，改写颜色题及对应证据，保留合成试答标识。"""
     question = ('样表中甲计划测色，尚未披露实测颜色，乙为绿。仅据样表回答甲和乙的实测颜色，未披露时说明。'
                 if unknown else '样表中甲为红，乙为绿。从甲和乙中任选至少一项，写明对象与颜色，资料编号可省略。')
     first = '甲未披露实测颜色' if unknown else '甲为红'
@@ -48,7 +48,7 @@ def make_paths(root, unknown):
             record['upstream_sha256'] = fx.sha(root / 'up.json')
         book = load_workbook(root / 'table.xlsx', rich_text=True)
         sheet = book[fx.TASK]
-        links = record['checks']['A1']['links']
+        links = record['checks'][fx.C001]['links']
         for col in ('D', 'G'):
             links[col][0]['fragment'] = first
         fails = (['未说明甲未披露实测颜色、只列计划或挪用他项颜色', '乙不为绿'] if unknown
@@ -84,7 +84,7 @@ def make_paths(root, unknown):
             tests['missing']['change'] = dict(before=minimum[1:], after='')
             tests['mismatch']['change'] = dict(before=minimum[-1], after=mismatch[-1])
             tests['optional']['edit'] = f'从“{minimum}（资料 S{i}）。”只删资料编号'
-        return dict(id='A1', kind='unknown' if unknown else 'choice',
+        return dict(id=fx.C001, kind='unknown' if unknown else 'choice',
                     pass_quote=links['D'][i]['fragment'], fail_quote=fails[i],
                     minimum=minimum, tests=tests)
 
@@ -94,13 +94,13 @@ def make_paths(root, unknown):
         tests = plan['groups'][0]['tests']
         tests['swap']['submission'] = '甲为绿，乙未披露实测颜色。'
         tests['drop']['submission'] = first + '。'
-        record['checks']['L1']['negative']['submission'] = '它未披露实测颜色，它为绿。'
-        record['checks']['L2']['negative']['submission'] = answer + '（RGB）'
-        record['checks']['L3']['negative']['submission'] = first + '乙为绿'
+        record['checks'][fx.C003]['negative']['submission'] = '它未披露实测颜色，它为绿。'
+        record['checks'][fx.C004]['negative']['submission'] = answer + '（RGB）'
+        record['checks'][fx.C005]['negative']['submission'] = first + '乙为绿'
         plan['paths'] = [route(0, answer, '乙为绿。', '甲为绿，乙为绿。', '甲计划测色，乙为绿。')]
     else:
         # 从“甲且乙”改成“甲或乙”后，单独答乙已经合格，不可沿用旧题反例。
-        record['checks']['A1']['negative'].update(edit='只写错值', submission='甲为蓝。')
+        record['checks'][fx.C001]['negative'].update(edit='只写错值', submission='甲为蓝。')
         plan.update(groups=[], no_groups='只要求任选一个完整配对，不需逐对象交付',
                     paths=[route(0, '甲为红', '甲', '甲为绿', '甲为红。'),
                            route(1, '乙为绿', '乙', '乙为红', '乙为绿。')])
@@ -124,7 +124,7 @@ def audit_regressions(root, kind, record):
         yield '缺原始答卷', bad, '整卷原文'
     if kind == '任选':
         bad = deepcopy(record)
-        bad['checks']['A1']['negative'].update(edit='沿用原题单独答乙的反例', submission='乙为绿。')
+        bad['checks'][fx.C001]['negative'].update(edit='沿用原题单独答乙的反例', submission='乙为绿。')
         yield '同卷在单项和任选组一正一负', bad, '同卷同条件'
         bad = deepcopy(record)
         paths = bad['boundaries']['paths']
@@ -145,7 +145,7 @@ def audit_regressions(root, kind, record):
         yield '最简正确卷同时命中失败', bad, '不互斥'
         # 同步实际评分表、链接、凭据与试签，使拒绝确实来自条件核验。修改工作簿后不再复用原记录。
         bad = deepcopy(record)
-        links = bad['checks']['A1']['links']['E']
+        links = bad['checks'][fx.C001]['links']['E']
         links[1]['join_before'] = '或'
         book = load_workbook(root / 'table.xlsx', rich_text=True)
         book[fx.TASK]['E12'] = '或'.join(x['fragment'] for x in links)

@@ -26,9 +26,9 @@ class ReviewTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.a, self.r = fx.fixtures(self.root)
         self.audit = self.r['fairness']
-        self.row = self.audit['rows']['A1']
+        self.row = self.audit['rows'][fx.C001]
         self.pilot = self.r['pilot']
-        self.check = self.pilot['crosscheck']['A1']
+        self.check = self.pilot['crosscheck'][fx.C001]
 
     def validate(self, root=None, **opts):
         root = root or self.root
@@ -56,18 +56,18 @@ class ReviewTests(unittest.TestCase):
     def test_mixed_background(self):
         self.a['claims']['C0'].update(role='background', supplement=True)
         with self.assertRaisesRegex(ValueError, '混入'):
-            fairness(self.r, self.a, {'A1'}, lambda *args: None)
+            fairness(self.r, self.a, {fx.C001}, lambda *args: None)
 
     def test_conditional_requires_actual_branches(self):
         self.a['claims']['C0'].update(role='conditional', when='甲')
         with self.assertRaisesRegex(ValueError, '不适用正对照'):
-            fairness(self.r, self.a, {'A1'}, lambda *args: None)
+            fairness(self.r, self.a, {fx.C001}, lambda *args: None)
         self.change_kind('inactive')
         self.row['conditions'] = {'C0':dict(pass_quote='未写明前提', fail_quote='甲不为红')}
         with self.assertRaisesRegex(ValueError, '可见原句'):
-            fairness(self.r, self.a, {'A1'}, lambda *args: None)
+            fairness(self.r, self.a, {fx.C001}, lambda *args: None)
         self.row['conditions']['C0']['pass_quote'] = '甲为红'
-        fairness(self.r, self.a, {'A1'}, lambda *args: None)
+        fairness(self.r, self.a, {fx.C001}, lambda *args: None)
 
     def test_additional_evidence_and_alternative(self):
         a = self.a
@@ -76,18 +76,18 @@ class ReviewTests(unittest.TestCase):
         a['sources']['S2'] = dict(a['sources']['S0'], label='S2', title='另一份样表', url='https://example.org/extra')
         a['evidence']['E2'] = dict(a['evidence']['E0'], source_id='S2')
         x['alternatives'] = [dict(answer='甲为红', boundary='另一张表对应甲', evidence_ids=['E2'])]
-        self.assertIn('A1', impact(a, self.r, ['S2'])['criteria'])
+        self.assertIn(fx.C001, impact(a, self.r, ['S2'])['criteria'])
         assess_scope(a, self.root)
         with self.assertRaisesRegex(ValueError, '替代路线'):
-            fairness(self.r, a, {'A1'}, lambda *args: None)
+            fairness(self.r, a, {fx.C001}, lambda *args: None)
         self.change_kind('source')
         self.audit['cases']['a']['locator'] = '另一张样表第一行'
-        self.audit['alternatives'] = {'Q0':[dict(id='A1', answer='甲为红', kind='source',
+        self.audit['alternatives'] = {'Q0':[dict(id=fx.C001, answer='甲为红', kind='source',
                                                    quote='甲为红', reason='核对主张与另一表')]}
-        fairness(self.r, a, {'A1'}, lambda *args: None)
+        fairness(self.r, a, {fx.C001}, lambda *args: None)
         self.audit['alternatives']['Q0'][0]['quote'] = '未出现在卷中'
         with self.assertRaisesRegex(ValueError, '未在通过卷定位'):
-            fairness(self.r, a, {'A1'}, lambda *args: None)
+            fairness(self.r, a, {fx.C001}, lambda *args: None)
 
     def test_context_control(self):
         self.check['flags'] = ['context']
@@ -105,7 +105,7 @@ class ReviewTests(unittest.TestCase):
         self.rejects('未实质变化')
 
     def test_wrong_distinct_from_omission(self):
-        self.row['wrong'] = self.r['checks']['A1']['negative']
+        self.row['wrong'] = self.r['checks'][fx.C001]['negative']
         self.rejects('删除对照')
 
     def test_crosscheck_mandatory(self):
@@ -114,8 +114,8 @@ class ReviewTests(unittest.TestCase):
 
     def test_same_fail_requires_five_checks_even_when_unanimous(self):
         result = inspect(self.r, self.root)
-        self.assertEqual(result['signals']['A1'], ['all_fail'])
-        self.assertEqual(result['signals']['K1'], [])
+        self.assertEqual(result['signals'][fx.C001], ['all_fail'])
+        self.assertEqual(result['signals'][fx.C002], [])
         for field in ('question','answer','rubric','judge','tools'):
             old = self.check.pop(field)
             self.rejects(field)
@@ -126,7 +126,7 @@ class ReviewTests(unittest.TestCase):
         self.rejects('正反依据相同')
 
     def test_no_silent_pass(self):
-        self.pilot['crosscheck']['L1'].pop('consistency')
+        self.pilot['crosscheck'][fx.C003].pop('consistency')
         self.rejects('consistency')
 
     def test_disagreement_and_duplicate_loss(self):
@@ -138,18 +138,18 @@ class ReviewTests(unittest.TestCase):
         self.rejects('reverse')
 
     def test_correct_the_grader_first(self):
-        loss = self.pilot['trials'][0]['losses']['A1']
+        loss = self.pilot['trials'][0]['losses'][fx.C001]
         for label in 'CDEFH':
             loss['cause'] = label
             self.rejects('复判|退回|待核')
 
     def test_environment_requires_proof(self):
         trial = self.pilot['trials'][0]
-        trial['losses']['A1'].update(cause='G', impact='输出不足', event='cutoff', scope='local')
+        trial['losses'][fx.C001].update(cause='G', impact='输出不足', event='cutoff', scope='local')
         self.rejects('本卷回执')
-        check_trial(trial, dict(verdicts={'A1':0}, hits={}), '', {'finish_reason':'length'})
-        trial['losses']['A1']['event'] = 'truncated'
-        check_trial(trial, dict(verdicts={'A1':0}, hits={}), '',
+        check_trial(trial, dict(verdicts={fx.C001:0}, hits={}), '', {'finish_reason':'length'})
+        trial['losses'][fx.C001]['event'] = 'truncated'
+        check_trial(trial, dict(verdicts={fx.C001:0}, hits={}), '',
                     {'rounds':[{'calls':[{'output':{'status':'ok', 'truncated':True}}]}]})
 
     def test_access_and_mapping(self):
@@ -192,10 +192,10 @@ class ReviewTests(unittest.TestCase):
         self.a['handoff']['minimum_by_need']['Q0'] = '甲为红'
         self.a['handoff']['minimum_answer'] = '甲为红。乙为绿。'
         with self.assertRaisesRegex(ValueError, '最小充分答案'):
-            fairness(self.r, self.a, {'A1'}, lambda *args: None)
+            fairness(self.r, self.a, {fx.C001}, lambda *args: None)
         self.audit['minimum'] = dict(self.audit['cases']['a']['base'],
                                      submission=self.a['handoff']['minimum_answer'])
-        fairness(self.r, self.a, {'A1'}, lambda *args: None)
+        fairness(self.r, self.a, {fx.C001}, lambda *args: None)
 
     def test_incompatible_mode_stops_before_catalog(self):
         coverage = self.pilot['coverage']
@@ -230,26 +230,26 @@ class ReviewTests(unittest.TestCase):
         for ref in trial['ballots'].values():
             path = self.root / ref['path']
             vote = read(path)
-            vote['verdicts']['A1'] = 1
+            vote['verdicts'][fx.C001] = 1
             fx.put(path, vote, False)
             ref['sha256'] = fx.sha(path)
         result = analyze(plan, self.root)
         self.assertEqual(result['controls']['pooled']['false_pass']['n'], 3)
-        self.assertEqual(result['review_items'], {trial['submission_id']: {'A1': ['preset']}})
+        self.assertEqual(result['review_items'], {trial['submission_id']: {fx.C001: ['preset']}})
         self.rejects('争议裁决')
-        trial['disputes'] = {'A1':dict(source='E0', excerpt='错色仍算通过', decision=0,
+        trial['disputes'] = {fx.C001:dict(source='E0', excerpt='错色仍算通过', decision=0,
                                        reason='样表甲为红，反例抄为紫色')}
         self.rejects('逐字定位')
-        trial['disputes']['A1']['excerpt'] = '甲为红'
+        trial['disputes'][fx.C001]['excerpt'] = '甲为红'
         self.validate()
 
     def test_alternative_evidence_only_belongs_to_its_point(self):
         self.a['evidence']['E9'] = dict(excerpt='甲为赤色')
         self.a['openness']['Q0']['alternatives'] = [dict(evidence_ids=['E9'])]
-        self.audit['alternatives'] = {'Q0':[dict(id='A1')]}
+        self.audit['alternatives'] = {'Q0':[dict(id=fx.C001)]}
         scope = dispute_sources(self.r, self.a, fx.A)
-        self.assertEqual(scope['A1']['E9'], '甲为赤色')
-        self.assertNotIn('E9', scope['L1'])
+        self.assertEqual(scope[fx.C001]['E9'], '甲为赤色')
+        self.assertNotIn('E9', scope[fx.C003])
 
     def test_cannot_compare_before_all_nine_pilot_votes(self):
         self.r['high_impact'] = False
@@ -261,7 +261,7 @@ class ReviewTests(unittest.TestCase):
         plan = self.r['judge_plan']
         batch = self.root / plan['calibration']['path']
         preset = read(batch)
-        preset['cases'][plan['trials'][1]['submission_id']]['verdicts']['A1'] = 1
+        preset['cases'][plan['trials'][1]['submission_id']]['verdicts'][fx.C001] = 1
         fx.put(batch, preset, False)
         self.rejects('预设正反例.*摘要')
         previous = freeze_id(self.r)
@@ -278,8 +278,9 @@ class ReviewTests(unittest.TestCase):
             self.validate(expect_freeze=freeze_id(self.r), manifest=path, expect_manifest=fx.sha(path))
 
     def test_v5_two_vote_history_read_only(self):
-        # 合成缺交接字段的旧记录。仅在临时目录模拟过去已保管的清单，不签发新版。
+        # 合成缺交接和题号登记字段的旧记录。仅在临时目录模拟已保管的清单，不签发新版。
         self.a.pop('handoff')
+        self.a.pop('task_identity')
         fx.review_record(self.root, self.a)
         fx.put(self.root/'up.json', self.a)
         self.r['upstream_sha256'] = fx.sha(self.root/'up.json')

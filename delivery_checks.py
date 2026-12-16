@@ -28,14 +28,16 @@ def _url_key(url):
 _WEB = re.compile(r"""https?://[^\s<>"'“”‘’，。；、！）】|\x60]*""", re.I)
 
 
-def _urls(text):
-    result = set()
+def _url_strings(text):
     for match in _WEB.finditer(text):
         url = match.group().rstrip('.,;!')
         while url.endswith((')', ']')) and url.count(url[-1]) > url.count({')': '(', ']': '['}[url[-1]]):
             url = url[:-1]
-        result.add(_url_key(url))
-    return result
+        yield url
+
+
+def _urls(text):
+    return {_url_key(url) for url in _url_strings(text)}
 
 
 def _sources(upstream):
@@ -65,12 +67,20 @@ def _check_receipts(review, upstream, needed):
                  sid + ' 链接复核日期无效或早于取证日期')
 
 
-def verify_answer_delivery(upstream, body, receipt):
+def verify_answer_delivery(upstream, body, receipt, *, portable=False):
     """仅核定稿中的链接，不把题干网址或未采用的候选材料当成交付出处。"""
     visible = _urls(body.replace("&amp;", "&"))
     sources = _sources(upstream)
     unknown = visible - set(sources.values())
     _require(not unknown, '答案链接未登记或与来源不符 ' + '、'.join(sorted(unknown)))
+    if portable and upstream['handoff']['mode'] == 'open':
+        # 仅约束成稿主张，不把舍弃证据和未采用的替代路线塞进交付件。
+        for claim in upstream['claims'].values():
+            for eid in claim['evidence_ids']:
+                sid = upstream['evidence'][eid]['source_id']
+                _require(sid in sources and sources[sid] in visible,
+                         f'{sid} 答案缺少该主张的原始公开网址')
+                source_urls(upstream['sources'][sid]['url'])
     needed = defaultdict(set)
     for eid, ev in upstream['evidence'].items():
         sid = ev['source_id']
@@ -136,7 +146,71 @@ def _check_source_lines(text, used, sources, upstream, rid):
             _require(_urls(line) <= {sources[marked[0]]}, rid + ' H 栏网址与标记不符 ' + marked[0])
 
 
-def verify_rubric_delivery(record, upstream, workbook, answer_urls):
+# 新交付必须脱离制表机器与答案索引使用。冻结重放保留原版本语义。
+_LOCAL = re.compile(r"(?i)(?:file:|sandbox:|vscode:|[a-z]:[\\/]|~[/\\]|/(?:Users|home|private|var|tmp|mnt|Volumes)/|\\\\[^\\]+\\)")
+
+
+def source_urls(text):
+    """逐行提取完整地址，保留页码、查询参数、哈希路由。仅做离线检查。"""
+    from ipaddress import ip_address
+    found = []
+    for line in text.splitlines():
+        _require(not _LOCAL.search(_WEB.sub('', line)), 'H 栏不得使用本机路径或本地文件链接')
+        urls = list(_url_strings(line))
+        _require(len(urls) <= 1, 'H 栏每个来源网址须单独一行')
+        for url in urls:
+            _url_key(url)
+            u = urlsplit(url)
+            host = u.hostname.rstrip('.').lower()
+            _require(u.username is None and u.password is None and '\\' not in url and
+                     not host.endswith(('.localhost', '.local', '.internal', '.lan'))
+                     and host != 'localhost', '来源网址须为无凭据的公开链接')
+            try:
+                ip = ip_address(host)
+            except ValueError:
+                _require('.' in host and not re.fullmatch(r'[\d.]+', host), '来源网址不能是本机地址')
+            else:
+                _require(ip.is_global, '来源网址不能是本机或内网地址')
+            found.append(url)
+    return found
+
+
+def _portable_cell(cell, rid):
+    """验收实际可复制的显示文本。选填的原生链接不能代替明文网址。"""
+    text = str(cell.value or '')
+    target = cell.hyperlink.target if cell.hyperlink else None
+    if cell.data_type == 'f':
+        match = re.fullmatch(r'=HYPERLINK\(\s*"([^"]+)"(?:\s*[,;]\s*"([^"]*)")?\s*\)', text, re.I)
+        _require(match and not cell.hyperlink, f'{rid} H 栏公式须使用固定网址和可见原文')
+        target = match[1]
+        text = match[2] if match[2] is not None else target
+    urls = source_urls(text)
+    if target or cell.hyperlink:
+        _require(target in urls and not (cell.hyperlink and cell.hyperlink.location),
+                 f'{rid} H 栏链接须与明文公开网址一致，不得依赖本机或其他文件')
+    return text
+
+
+def _portable_evidence(text, rid, used, sources, upstream):
+    # 同行或紧邻上一行的标记与 URL 成对。逐个对照，不能借用答案索引。
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    pairs = []
+    for i, line in enumerate(lines):
+        urls = _urls(line)
+        if urls:
+            note = _WEB.sub('', line).strip()
+            if not note and i and not _urls(lines[i-1]):
+                note = lines[i-1]
+            pairs.append((note, urls))
+    for sid in used:
+        label = upstream['sources'][sid].get('label', sid)
+        tag = r'(?<![A-Za-z0-9])' + re.escape(label) + r'(?![A-Za-z0-9])'
+        matches = [urls for note, urls in pairs if re.search(tag, note)]
+        _require(matches and all(urls == {sources[sid]} for urls in matches),
+                 f'{rid} H 栏须为 {sid} 标记逐一列出对应完整公开网址，不能只指向答案索引')
+
+
+def verify_rubric_delivery(record, upstream, workbook, answer_urls, *, portable=False):
     from openpyxl import load_workbook
 
     sources = _sources(upstream)
@@ -151,6 +225,8 @@ def verify_rubric_delivery(record, upstream, workbook, answer_urls):
             item = record['checks'][rid]
             cell = row[7]
             visible = _cell_urls(cell, rid, upstream['handoff']['mode'] != 'open')
+            if portable:
+                displayed = _portable_cell(cell, rid)
             if str(row[1].value).startswith(('K_', 'L_')):
                 _require(visible <= _urls(item['task_basis']), rid + ' H 栏链接未对应任务或轨迹依据')
                 continue
@@ -159,12 +235,22 @@ def verify_rubric_delivery(record, upstream, workbook, answer_urls):
                 for part in branches:
                     for eid in part['evidence_ids']:
                         sid = upstream['evidence'][eid]['source_id']
+                        if portable and upstream['handoff']['mode'] == 'open':
+                            _require(sid in sources, f'{rid} {sid} 缺原始公开网址')
                         if sid in sources:
                             used[sid].add(eid)
             _require(visible <= {sources[s] for s in used}, rid + ' H 栏链接未对应本行证据')
             _check_source_lines(str(cell.value or ''), used, sources, upstream, rid)
+            if portable:
+                # 题内自足的原表已随 B3 交付。若引用外部依据，仍须显示原始网址。
+                prompt = str(sheet['B3'].value or '') if upstream['handoff']['mode'] == 'prompt' else ''
+                external = [sid for sid, ids in used.items()
+                            if not prompt or sources[sid] in visible | answer_urls
+                            or not all(upstream['evidence'][eid].get('excerpt')
+                                       and upstream['evidence'][eid]['excerpt'] in prompt for eid in ids)]
+                _portable_evidence(displayed, rid, external, sources, upstream)
             for sid, ids in used.items():
-                if sources[sid] in visible | answer_urls:
+                if sources[sid] in visible or (not portable and sources[sid] in answer_urls):
                     needed[sid].update(ids)
                 elif upstream['handoff']['mode'] == 'open':
                     raise ValueError(f'{rid} {sid} 的公开网址未出现在 H 栏或配套答案索引')

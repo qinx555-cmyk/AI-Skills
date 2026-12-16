@@ -52,11 +52,10 @@ class CheckSubmission(unittest.TestCase):
                          expect_freeze=frozen['freeze_id'])
         self.grade = {k: frozen[k] for k in ('task_id', 'revision', 'freeze_id', 'rubric_sha256')}
         self.grade.update(submission_id='007', submission_sha256=fx.sha(self.answer),
-                          verdicts=dict(A1=0, K1=state, L1=1, L2=1, L3=1), hits={},
+                          verdicts=dict(zip(fx.RID, [0, 0 if risks else state, 1, 1, 1])), hits={},
                           raw=None, total=11, final=None)
         if risks:
-            self.grade.update(verdicts=dict(A1=0, A2=0, L1=1, L2=1, L3=1),
-                              hits=dict(A1='甲为蓝', A2='乙为黄'), raw=15, total=25, final=0.5)
+            self.grade.update(hits={fx.C001: '甲为蓝', fx.C002: '乙为黄'}, raw=15, total=25, final=0.5)
         elif state != '?':
             trace = fx.trace_artifact(root, self.grade, 'events.json', 'run-007',
                                       self.grade['submission_sha256'], bool(state))
@@ -117,14 +116,14 @@ class CheckSubmission(unittest.TestCase):
             self.assertEqual(result['blind_review'], 'verified')
             self.assertEqual(result['final'], (3 + 3 * state) / 11)
             self.reject('同卷轨迹', trace=None, expect_trace=None)
-            self.grade['k_decisions']['K1']['pass'] = not bool(state)
+            self.grade['k_decisions'][fx.C002]['pass'] = not bool(state)
             self.save()
             self.reject('轨迹判定')
 
     def test_pending(self):
         self.sample('?')
         result = self.cli(2)
-        self.assertEqual((result['status'], result['pending']), ('pending', ['K1']))
+        self.assertEqual((result['status'], result['pending']), ('pending', [fx.C002]))
         self.assertEqual((result['raw'], result['final'], result['total']), (None, None, 11))
         self.grade['raw'] = 3
         self.save()
@@ -133,14 +132,14 @@ class CheckSubmission(unittest.TestCase):
     def test_missing_trace_dispute_cannot_produce_a_score(self):
         self.sample('?')
         self.args['review'] = self.record.parent / 'down.json'
-        self.revise_vote(verdicts=dict(self.grade['verdicts'], K1=0))
-        self.grade['disputes'] = {'K1': dict(source='task_basis', excerpt='模拟任务',
+        self.revise_vote(verdicts={**self.grade['verdicts'], fx.C002: 0})
+        self.grade['disputes'] = {fx.C002: dict(source='task_basis', excerpt='模拟任务',
                                             decision='?', reason='当前无平台轨迹，不能确定是否调用')}
         self.save()
         result = self.cli(2)
-        self.assertEqual(result['disputes'], ['K1'])
+        self.assertEqual(result['disputes'], [fx.C002])
         self.assertIsNone(result['final'])
-        self.grade['disputes']['K1']['decision'] = 0
+        self.grade['disputes'][fx.C002]['decision'] = 0
         self.save()
         self.reject('裁决与最终判定')
 
@@ -153,7 +152,7 @@ class CheckSubmission(unittest.TestCase):
         self.reject('指定版本', historical=True)
         self.reject('调用轨迹摘要', trace=self.answer)
         self.reject('原判摘要', expect_record='0' * 64)
-        # 同样只错 A1，总分及逐项标记不变，但已换卷。
+        # 同样只错第一个考点，总分及逐项标记不变，但已换卷。
         self.answer.write_text('甲为绿，乙为绿。', encoding='utf-8')
         self.assertIn('答卷摘要', self.cli(1))
         self.grade['submission_sha256'] = fx.sha(self.answer)
@@ -161,10 +160,10 @@ class CheckSubmission(unittest.TestCase):
         self.reject('平台轨迹与题号')
 
     def test_semantic_id_and_binary_checks_after_new_digest(self):
-        for key, value, error in [('revision', 'other', '版本'), ('task_id', 'other', '题号'),
+        for key, value, error in [('revision', 'other', '版本'), ('task_id', fx.OTHER_TASK, '题号'),
                                   ('total', 10, '分母'), ('raw', 4, '加权分'), ('final', 1, '封顶'),
-                                  ('hits', {'A1': '乙为蓝'}, '表外风险'),
-                                  ('verdicts', {'A1': 0}, '考点')]:
+                                  ('hits', {fx.C001: '乙为蓝'}, '表外风险'),
+                                  ('verdicts', {fx.C001: 0}, '考点')]:
             with self.subTest(key=key):
                 self.sample()
                 self.grade[key] = value
@@ -172,11 +171,11 @@ class CheckSubmission(unittest.TestCase):
                 self.reject(error)
         for bad in (False, '0', '?', 2, 0.0):
             self.sample()
-            self.grade['verdicts']['A1'] = bad
+            self.grade['verdicts'][fx.C001] = bad
             self.save()
             self.reject('只允许')
         self.sample()
-        self.grade['k_decisions']['K1']['required_skills'] = ['wrong']
+        self.grade['k_decisions'][fx.C002]['required_skills'] = ['wrong']
         self.save()
         self.reject('指定技能')
 
@@ -191,14 +190,14 @@ class CheckSubmission(unittest.TestCase):
         self.save()
         self.reject('封顶线')
         self.grade['cap'] = 0.5
-        self.grade['hits']['A1'] = '甲为绿'
+        self.grade['hits'][fx.C001] = '甲为绿'
         self.save()
         self.reject('原句')
-        self.grade['hits'] = {'A1': '甲为蓝'}
-        self.grade['verdicts']['A1'] = 1
+        self.grade['hits'] = {fx.C001: '甲为蓝'}
+        self.grade['verdicts'][fx.C001] = 1
         self.save()
         self.reject('逐项判定')
-        self.grade['verdicts'].update(A1=0, L1=0, L2=0)
+        self.grade['verdicts'].update({fx.C001: 0, fx.C003: 0, fx.C004: 0})
         self.grade.update(raw=5, final=0.2, cap=0.6)
         self.make_votes()
         self.save()
@@ -236,29 +235,29 @@ class CheckSubmission(unittest.TestCase):
         self.revise_vote(trace_sha256='0' * 64)
         self.reject('trace_sha256')
         self.sample('risk')
-        self.revise_vote(hits={'A1': '甲为绿'})
+        self.revise_vote(hits={fx.C001: '甲为绿'})
         self.reject('风险')
 
     def test_risk_dispute_recovers_linked_evidence(self):
         self.sample('risk')
-        self.revise_vote(hits={'A2': '乙为黄'})
+        self.revise_vote(hits={fx.C002: '乙为黄'})
         self.reject('争议|分歧')
         # 只改变是否封顶，逐项得分一致仍须回查与本行关联的原始证据。
         decision = dict(source='E0', excerpt='甲为红', decision=0,
                         reason='样表明确写甲为红，答卷却断言甲为蓝且未撤回，满足触发条件')
-        self.grade['disputes'] = {'A1': decision}
+        self.grade['disputes'] = {fx.C001: decision}
         self.save()
         self.reject('审核记录')
         self.args['review'] = self.record.parent / 'down.json'
         self.reject('冻结标识', review=self.root / 'calls' / 'down.json')
         self.assertEqual(self.cli(0)['final'], 0.5)
-        self.grade['disputes']['A1'] = dict(decision, source='E1', excerpt='乙为绿')
+        self.grade['disputes'][fx.C001] = dict(decision, source='E1', excerpt='乙为绿')
         self.save()
         self.reject('未关联')
-        self.grade['disputes']['A1'] = dict(decision, excerpt='甲为紫')
+        self.grade['disputes'][fx.C001] = dict(decision, excerpt='甲为紫')
         self.save()
         self.reject('证据原件')
-        self.grade['disputes']['A1'] = decision
+        self.grade['disputes'][fx.C001] = decision
         self.save()
         capture = self.record.parent / 'S0.txt'
         original = capture.read_bytes()
@@ -273,20 +272,20 @@ class CheckSubmission(unittest.TestCase):
         self.args['review'] = self.record.parent / 'down.json'
         # 两票反对 K 通过，但原件证明同卷确有相应调用。
         for index in (0, 1):
-            self.revise_vote(index, verdicts=dict(self.grade['verdicts'], K1=0, L1=0))
+            self.revise_vote(index, verdicts={**self.grade['verdicts'], fx.C002: 0, fx.C003: 0})
         self.reject('争议|分歧')
         self.grade['disputes'] = {
-            'K1': dict(source='trace', excerpt='event-1', decision=1,
+            fx.C002: dict(source='trace', excerpt='event-1', decision=1,
                        reason='同卷事件确认实际调用了查表工具且返回了样表'),
-            'L1': dict(source='submission', excerpt='甲为红', decision=1,
+            fx.C003: dict(source='submission', excerpt='甲为红', decision=1,
                        reason='原文明确写出对象甲，指代没有歧义')}
         self.save()
         result = self.cli(0)
-        self.assertEqual((result['raw'], result['disputes']), (6, ['K1', 'L1']))
-        self.grade['disputes']['K1']['source'] = 'submission'
+        self.assertEqual((result['raw'], result['disputes']), (6, [fx.C002, fx.C003]))
+        self.grade['disputes'][fx.C002]['source'] = 'submission'
         self.save()
         self.reject('未关联')
-        self.grade['disputes']['K1'].update(source='trace', excerpt='event-9')
+        self.grade['disputes'][fx.C002].update(source='trace', excerpt='event-9')
         self.save()
         self.reject('引文|证据|原文|摘录')
 

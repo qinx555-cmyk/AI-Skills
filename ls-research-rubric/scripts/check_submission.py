@@ -59,7 +59,7 @@ def frozen_rows(manifest, grade, workbook, freeze, historical):
     # 只使用经摘要匹配的同一份字节。正式评分前由 check_release 回放整套冻结依据。
     with redirect_stdout(StringIO()):
         task, _, weights, caps, process, _ = worksheet(
-            BytesIO(raw), [], k_weight=k_weight, historical=historical)
+            BytesIO(raw), [], k_weight=k_weight, historical=historical, replay_pinned=True)
     require(task == manifest['task_id'], '计分表题号与冻结清单不符')
     required = manifest.get('required_skills')
     require(isinstance(required, dict) and required.keys() == process
