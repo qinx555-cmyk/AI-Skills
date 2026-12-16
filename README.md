@@ -17,7 +17,7 @@
 
 ## 安装与调用
 
-把需要的完整 Skill 目录复制到所用 Agent 的技能目录。例如 Codex 的 `$CODEX_HOME/skills`（未设置时通常为 `~/.codex/skills`）。如有同名目录，先备份并比较，不要直接覆盖。各 Skill 可单独安装。
+把需要的完整 Skill 目录复制到所用 Agent 的技能目录。例如 Codex 的 `$CODEX_HOME/skills`（未设置时通常为 `~/.codex/skills`）。如有同名目录，先备份并比较，不要直接覆盖。出题和评分可分别使用。安装其中任意一个时，须把仓库根目录的 `loop_guard.py`、`delivery_checks.py` 和 `loop-guard.md` 一同放在技能文件夹的上一级，保留相对路径。
 
 ```text
 使用 $ai-project-engineering 帮我开发或修复这个项目，先核对实际入口、需求和模块边界。
@@ -40,7 +40,7 @@ python3 -B tests/bench_loop_checks.py
 python3 -B tests/check_boundary_cases.py
 ```
 
-这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-platform` 表示指定来源，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。
+这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-api` 标记新试答来源，保留 `approved-model-platform` 供旧记录核查，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。离线测试不需要密钥。联网试答须按试答说明另行配置两个已核验的服务和各自的密钥。
 
 ## 独立脚本
 

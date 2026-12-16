@@ -1,1 +1,16 @@
 .DS_Store
+
+# Private settings and raw pilot material stay outside shared skills.
+.bench-local/
+.pilot-private/
+regression-*.json
+regression-*/
+.env
+.env.local
+.bench-records/
+*.key
+*.pem
+*.sqlite3*
+__pycache__/
+*.py[cod]
+endpoints.json
