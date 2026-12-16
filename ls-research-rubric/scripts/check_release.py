@@ -64,13 +64,14 @@ def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def worksheet(path, log, k_weight=None, *, historical=False):
+def worksheet(path, log, k_weight=None, *, historical=False, replay_pinned=False, identity=None):
     with closing(load_workbook(path, read_only=True)) as book, \
             closing(load_workbook(path, read_only=True, data_only=True)) as cache:
         home = rows(book[HOME], 4)
         title = home[19][3]
         require(audit(book, cache, title, review_log=log, k_weight=k_weight,
-                      historical=historical) == 0, "工作簿结构校验失败")
+                      historical=historical, replay_pinned=replay_pinned,
+                      identity=identity) == 0, "工作簿结构校验失败")
         data = rows(book[title], 9)
     weights = {r[0]: r[2] for r in home[20:32]}
     end = next(i for i in range(36, len(home)) if home[i][0] == "风险标记criteria总数")
@@ -380,6 +381,9 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
 def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_manifest,
               write_manifest, expect_trace, replay_pinned, gate):
     upstream = verify_release(record, answer, workbook, root, allow_legacy_synthesis=replay_pinned)
+    # 旧题只按原冻结号、原清单及独立清单摘要回放。新题的登记原件随上游摘要冻结。
+    old_id = replay_pinned and "task_identity" not in upstream
+    registration = upstream.get("task_identity")
     log = []
     override = record.get("k_weight_override")
     if "k_weight_override" in record:
@@ -392,11 +396,12 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
             "只可在新建设计验收时另存冻结清单，禁止从待判记录生成基准")
     # 新设计一律对照内置空白版。已冻结原卷复核仍以其独立留存的文件摘要和清单为准。
     if not scoring:
-        validate_template(workbook, replay_pinned=replay_pinned)
+        validate_template(workbook, replay_pinned=old_id, identity=registration)
     # 仅按独立保管的旧冻结号及原清单重放旧版。新设计不能靠删掉检查记录降级。
     historical = scoring and bool(record["hazards"]) and expect_freeze == v3_freeze_id(record)
     title, question, weights, caps, process, failures = worksheet(
-        workbook, log, override["weight"] if override else None, historical=historical)
+        workbook, log, override["weight"] if override else None, historical=historical,
+        replay_pinned=old_id, identity=registration)
     risk_rows = set() if historical else set(caps)
     ids = list(weights)
     pool = set(ids)
@@ -587,8 +592,8 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
     if not scoring and not replay_pinned:
         answer_root = local(root, record["upstream_review"]).parent
         receipt = read(local(answer_root, upstream["review"]["evidence"]))
-        answer_urls = verify_answer_delivery(upstream, md.split(question, 1)[1], receipt)
-        verify_rubric_delivery(record, upstream, workbook, answer_urls)
+        answer_urls = verify_answer_delivery(upstream, md.split(question, 1)[1], receipt, portable=True)
+        verify_rubric_delivery(record, upstream, workbook, answer_urls, portable=True)
     current = manifest_for(record, frozen, ledger)
     if gate:
         gate.question = question
@@ -604,7 +609,7 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         print("冻结清单 SHA256", hashlib.sha256(raw).hexdigest())
     known = total - sum(weights[k] for k in pending)
     result = f"正文及可核项 {known}，正式分待核" if pending else f"定稿实测 {known}/{total}"
-    if 'handoff' not in upstream:
+    if 'handoff' not in upstream or old_id:
         print("按原清单回放历史版，不构成新版设计验收。")
     print(f"验收记录校验通过：{title}，{len(ids)} 个考点，{len(hazards)} 类高影响错误，{result}。")
     print(f"冻结标识 {frozen}")

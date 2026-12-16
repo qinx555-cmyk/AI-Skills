@@ -1,16 +1,21 @@
-"""只读核对 1211 评分表的评分行和首页统计，不执行 Excel 公式。"""
+"""只读核对 LS research rubric 1211 的评分行和首页统计，不执行 Excel 公式。"""
 
 import argparse
 from collections import Counter
 from contextlib import closing
 import json
+from pathlib import Path
 import re
+import sys
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from module_weight import ALLOWED_WEIGHTS, default_k_weight
 from risk_rules import parse_rule
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from task_identity import criterion_id, parse_task_id, validate_metadata
 
 HOME = "Rubrics说明"
 # 分别按 1211 原始工作簿的 B18 和 B7 逐字核对。保留原标点、大小写和表名写法。
@@ -126,7 +131,8 @@ def check_formula(i, formula, title, first, last, end, total, errors, review):
     (errors if 20 <= i <= 34 else review).append(f"D{i} 未识别的公式 {formula}")
 
 
-def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, historical=False):
+def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, historical=False,
+          replay_pinned=False, identity=None):
     errors, review = [], []
     home, saved = rows(book[HOME], 5), rows(cache[HOME], 5)
     title = sheet or home[19][3]
@@ -135,7 +141,16 @@ def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, h
     data = rows(book[title], 9)
     if len(data) <= 11 or data[11] != FIELDS:
         raise ValueError(f"{title} 的 A11:I11 与 1211 表头不符，预期 {FIELDS}")
-    if not data[1][1] or data[1][1] != home[19][3]:
+    strict = not (historical or replay_pinned)
+    if strict:
+        parse_task_id(title)
+        if title != home[19][3] or title != data[1][1]:
+            errors.append("首页 D19、题页名和 B1 必须为同一题号")
+        try:
+            validate_metadata(title, data[4][1], data[5][1], data[6][1], identity=identity)
+        except ValueError as exc:
+            errors.append(str(exc))
+    elif not data[1][1] or data[1][1] != home[19][3]:
         errors.append("题目页 B1 题号缺失或与首页 D19 不符")
     if not data[2][1] or not data[3][1]:
         errors.append("题目页缺少 Title 或 Instruction")
@@ -160,8 +175,15 @@ def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, h
     ids, counts, flags, labels, used = {}, Counter(), Counter(), [], []
     for n, row in enumerate(data[12:], 12):
         values = ["" if v is None else str(v).strip() for v in row]
-        if not any(values):
+        if not any(values) and not (strict and any(v is not None for v in row)):
             continue
+        if strict:
+            next_row = used[-1] + 1 if used else 12
+            if n != next_row:
+                errors.append(f"{title}!A{next_row} 缺少考点，评分行须从第 12 行连续填写")
+            expected_id = criterion_id(title, n - 11)
+            if row[0] != expected_id:
+                errors.append(f"{title}!A{n} 考点编号应为 {expected_id}")
         used.append(n)
         rid, mod, name, passed, failed, deliverables, _, _, risk = values
         if not historical:
@@ -205,6 +227,8 @@ def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, h
             flags[risk] += 1
     if not used:
         raise ValueError("从第 12 行起未找到评分项")
+    if strict and counts[K_MODULE] and str(data[5][1]).strip() == "未指定":
+        errors.append(f"{title}!B5 未指定调用，不能设置 K 考点")
     if Counter(labels) != Counter(L_TITLES):
         errors.append("L 模块应各有一条 " + "、".join(L_TITLES))
 
@@ -293,7 +317,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workbook", help="1211 评分表.xlsx")
     parser.add_argument("--sheet", help="题目页名，默认使用首页 D19 的题号")
-    parser.add_argument("--historical", action="store_true", help="只读复核旧版数值及结构，不能代替新表验收")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--historical", action="store_true", help="只读复核旧版数值及结构，不能代替新表验收")
+    mode.add_argument("--identity", type=Path, help="核对新表与本题的题号登记文件")
     parser.add_argument("--k-weight", type=int, choices=ALLOWED_WEIGHTS,
                         help="仅用于明确指定或同版复建的 K 权重，缺省按非 K 满分定档")
     args = parser.parse_args()
@@ -302,7 +328,9 @@ if __name__ == "__main__":
             print("仅供历史结构比对，未执行新版空白模板检查，不签发验收结论。")
         else:
             from template_1211 import validate_template
-            validate_template(args.workbook)
+            validate_template(args.workbook, identity=args.identity)
+            if args.identity is None:
+                print("仅核对表内题号与字段一致性，未核验题号登记来源")
         with closing(load_workbook(args.workbook, read_only=True)) as book, \
                 closing(load_workbook(args.workbook, read_only=True, data_only=True)) as cache:
             raise SystemExit(audit(book, cache, args.sheet, k_weight=args.k_weight, historical=args.historical))

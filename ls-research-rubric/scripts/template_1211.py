@@ -18,11 +18,13 @@ from audit_1211 import HOME, audit, normalized_formula
 from module_weight import ALLOWED_WEIGHTS
 from risk_rules import parse_rule
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from task_identity import TYPES, criterion_id, metadata_fields, parse_task_id, read_identity, validate_metadata
+
 TEMPLATE = Path(__file__).resolve().parents[1] / "assets" / "1211-blank.xlsx"
 TEMPLATE_SHA256 = "5fa48204c149fe291b1ff96cd9b7facbc3b35ec00bfc3ee6edd63f8e9cbefe87"
 DELIVERABLE = '["output.md"]'
-TYPES = ("T1_信息综合", "T2_方案设计", "T3_问题诊断", "T4_预测推断", "T5_决策支持")
-STANDARD_ID = re.compile(r"(S\d\d)-K\d\d(?:_K\d\d)*-(T\d)-\d{3}")
+LEGACY_ID = re.compile(r"(S\d\d)-K\d\d(?:_K\d\d)*-(T\d)-\d{3}")
 EMPTY_MARKS = {"", "/", "-", "—", "n/a", "na", "null", "tbd", "待填", "待补", "占位", "待定"}
 STATS = (*range(20, 35), *range(36, 40))
 SCORE_TEXT = re.compile(
@@ -39,7 +41,8 @@ def template_book():
     return load_workbook(BytesIO(raw), rich_text=True)
 
 
-def _task_id(value):
+def _legacy_task_id(value):
+    """仅用于已冻结工作簿的原版回放。"""
     if (not isinstance(value, str) or not value.strip() or value != value.strip()
             or len(value) > 31 or value.casefold() in {HOME.casefold(), "history"}
             or value.startswith(("=", "'")) or value.endswith("'")
@@ -48,11 +51,13 @@ def _task_id(value):
     return value
 
 
-def new_workbook(task_id, count=0):
-    """只填题号和必要的公式引用。count 为预留的考点数，不写入计分内容。"""
-    title = _task_id(task_id)
+def new_workbook(task_id, count=0, *, identity=None):
+    """新建副本。按登记文件预填已知元数据，按实际考点数预填连续编号。"""
+    parse_task_id(task_id)
+    title = task_id
     if type(count) is not int or not 0 <= count <= 1048576 - 11:
         raise ValueError("考点数超出题目页可用行数")
+    fields = metadata_fields(read_identity(identity, title)) if identity is not None else ()
     book = template_book()
     home, task = book.worksheets
     original = quote_sheetname(task.title) + "!"
@@ -60,6 +65,9 @@ def new_workbook(task_id, count=0):
     if task.title != title:
         raise ValueError("题页名称与现有名称冲突")
     home["D19"] = task["B1"] = title
+    for r, value in enumerate(fields, 4):
+        if value is not None:
+            task.cell(r, 2, value)
     last = 11 + count
     for i in (*range(20, 32), *range(36, 39)):
         ref = home[f"D{i}"]
@@ -74,6 +82,8 @@ def new_workbook(task_id, count=0):
             dim = copy(task.row_dimensions[end])
             dim.index = r
             task.row_dimensions[r] = dim
+    for index in range(1, count + 1):
+        task.cell(index + 11, 1, criterion_id(title, index))
     book.calculation.fullCalcOnLoad = True
     return book
 
@@ -94,7 +104,7 @@ def _fixed_errors(base, sheet, editable):
             yield f"{sheet.title}!{where} 固定区或保留空白已变更"
 
 
-def _content_errors(tpl, book, last, *, replay_pinned=False):
+def _content_errors(tpl, book, last, *, replay_pinned=False, identity=None):
     home, task = book.worksheets
     base, blank = tpl.worksheets
     title = task.title
@@ -124,7 +134,12 @@ def _content_errors(tpl, book, last, *, replay_pinned=False):
             match = re.fullmatch(re.escape(prefix) + r"(\d+),A" + str(i) + r"\)", expr)
             if not match or not last <= int(match[1]) <= 1048576:
                 yield f"{HOME}!D{i} 计数公式须指向本题 {col}12 至末项，并匹配 A{i}"
-    coded = STANDARD_ID.fullmatch(title)
+    coded = LEGACY_ID.fullmatch(title) if replay_pinned else None
+    if not replay_pinned:
+        try:
+            validate_metadata(title, *(_text(task[f"B{i}"].value) for i in (4, 5, 6)), identity=identity)
+        except ValueError as exc:
+            yield str(exc)
     for i in (1, 2, 3, 4, 5, 6, 8, 9):
         cell = task[f"B{i}"]
         value = _text(cell.value)
@@ -134,7 +149,7 @@ def _content_errors(tpl, book, last, *, replay_pinned=False):
             continue
         if i == 4 and coded and re.match(r"S\d{2}", value.strip()) and not value.strip().startswith(coded[1]):
             yield f"{title}!B4 场景与题号不符"
-        if i == 6 and re.sub(r"\s+", "", value) not in TYPES:
+        if replay_pinned and i == 6 and re.sub(r"\s+", "", value) not in TYPES:
             yield f"{title}!B6 请填写模板规定的任务类型和名称"
         elif i == 6 and coded and not value.strip().startswith(coded[2]):
             yield f"{title}!B6 任务类型与题号不符"
@@ -148,7 +163,11 @@ def _content_errors(tpl, book, last, *, replay_pinned=False):
     valid_risks = {base.cell(r, 1).value for r in (36, 37, 38)}
     for i in range(12, last + 1):
         rid = task.cell(i, 1).value
-        if not isinstance(rid, str) or rid != rid.strip() or rid.strip().casefold() in EMPTY_MARKS:
+        if not replay_pinned:
+            expected = criterion_id(title, i - 11)
+            if rid != expected:
+                yield f"{title}!A{i} 考点编号应为 {expected}"
+        elif not isinstance(rid, str) or rid != rid.strip() or rid.strip().casefold() in EMPTY_MARKS:
             yield f"{title}!A{i} 考点编号须为非空文本，评分行须连续"
         if task.cell(i, 6).value != DELIVERABLE:
             yield f"{title}!F{i} 必须为 {DELIVERABLE}"
@@ -179,7 +198,7 @@ def _content_errors(tpl, book, last, *, replay_pinned=False):
             yield f"{title}!B5 未指定调用，不能设置 K 考点"
 
 
-def validate_template(path, *, replay_pinned=False):
+def validate_template(path, *, replay_pinned=False, identity=None, question=None):
     """逐格比较模板。计分、判据、K 分档等仍由既有审计独立处理。"""
     from template_layout import layout_errors
     # 这些部件可能在读取工作簿时被忽略。模板无任何此类附件。
@@ -194,7 +213,14 @@ def validate_template(path, *, replay_pinned=False):
         if len(book.sheetnames) != 2 or len(book.worksheets) != 2 or book.sheetnames[0] != HOME:
             raise ValueError("只能依次保留 Rubrics说明 和题号两页")
         home, task = book.worksheets
-        _task_id(task.title)
+        if question is not None and str(task["B3"].value).strip() != question.strip():
+            raise ValueError("B3 题面与上游交接版本不符")
+        if replay_pinned:
+            _legacy_task_id(task.title)
+        else:
+            parse_task_id(task.title)
+            if isinstance(identity, (str, Path)):
+                identity = read_identity(identity, task.title)
         used = {r for (r, c), cell in task._cells.items()
                 if r >= 12 and c <= 9 and cell.value is not None}
         last = max(used, default=11)
@@ -204,7 +230,7 @@ def validate_template(path, *, replay_pinned=False):
         # 历史清单还会独立校验整表摘要。仅在内存中匹配旧模板的首页分隔位置。
         if replay_pinned and home.freeze_panes == "A4":
             tpl.worksheets[0].freeze_panes = "A4"
-        errors = list(_content_errors(tpl, book, last, replay_pinned=replay_pinned))
+        errors = list(_content_errors(tpl, book, last, replay_pinned=replay_pinned, identity=identity))
         errors.extend(layout_errors(tpl, book, last))
         if errors:
             raise ValueError("1211 白名单检查未通过\n" + "\n".join(errors[:25]) +
@@ -226,9 +252,9 @@ def _writing_notes(task):
     if omissions:
         yield "核对必要事实漏答时是否可判，避免误伤任选项 " + "、".join(omissions)
 
-def check_workbook(path, k_weight=None):
+def check_workbook(path, k_weight=None, *, identity=None):
     """新表白名单和数值审计，不执行公式或代替独立终审。"""
-    validate_template(path)
+    validate_template(path, identity=identity)
     report = StringIO()
     review = []
     with closing(load_workbook(path, read_only=True)) as book, \
@@ -249,25 +275,31 @@ def main():
     init = sub.add_parser("init", help="初始化新题，不覆盖已有文件")
     init.add_argument("task_id")
     init.add_argument("output", type=Path)
-    init.add_argument("--count", type=int, default=0, help="预留考点行数，超过 46 行时按实际数传入")
+    init.add_argument("--count", type=int, default=0, help="预填连续考点编号的行数，默认不填")
+    init.add_argument("--identity", type=Path, help="按本题的题号登记文件预填已知的 B4 至 B6")
     check = sub.add_parser("check", help="按内置模板检查导出结果")
     check.add_argument("path", type=Path)
+    check.add_argument("--identity", type=Path, help="核对成表与本题的题号登记文件")
     check.add_argument("--k-weight", type=int, choices=ALLOWED_WEIGHTS, help="仅用于有明确指定依据的权重")
     args = parser.parse_args()
     try:
         if args.action == "init":
             if args.output.suffix.lower() != ".xlsx":
                 raise ValueError("副本须使用 .xlsx 扩展名")
-            with closing(new_workbook(args.task_id, args.count)) as book:
+            with closing(new_workbook(args.task_id, args.count, identity=args.identity)) as book:
                 out = BytesIO()
                 book.save(out)
                 with args.output.open("xb") as file:
                     file.write(out.getvalue())
+            if args.identity is None:
+                print("仅核对题号格式，未核验题号登记来源")
             print(f"已生成待填副本 {args.output}，尚未验收")
         else:
-            review = check_workbook(args.path, args.k_weight)
+            review = check_workbook(args.path, args.k_weight, identity=args.identity)
             for message in review:
                 print("待复核", message)
+            if args.identity is None:
+                print("仅核对表内题号与字段一致性，未核验题号登记来源")
             print("1211 白名单及结构检查通过，未执行 Excel 重算或正式验收")
     except (OSError, ValueError, TypeError, LookupError, BadZipFile, InvalidFileException,
             AttributeError, OverflowError, StopIteration) as exc:

@@ -23,6 +23,7 @@ from pilot_pool import API_SOURCE, api_catalog, eligible_models
 from review_checks import attachment, require
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loop_guard import check_upstream
+from task_identity import verify_upstream
 
 from pilot_endpoints import PRIVATE
 MCP_KEY_NAME = 'retrieval.key'
@@ -125,13 +126,17 @@ def prepare(api, root, task, revision, question, answer, rubric, conditions, max
     return info, pick, state
 
 
-def verified_needs(upstream, task, question, answer, *, coverage=None, mcp_only=False):
+def verified_needs(upstream, task, question, answer, *, rubric=None, coverage=None, mcp_only=False):
     upstream = upstream or answer.with_name('up.json')
     require(upstream.is_file(), '请用 --upstream 指明已核验的上游记录')
     original = read(upstream)
     require(original['task_id'] == task and text_hash(original['question']) == text_hash(question),
             '发题内容与上游原题不符')
     verify_answer(original, answer, upstream.parent)
+    registration = verify_upstream(original)
+    if rubric is not None:
+        from template_1211 import validate_template
+        validate_template(rubric, identity=registration, question=original['question'])
     assess_scope(original, upstream.parent)
     check_upstream(upstream.parent, original)
     if coverage is not None:
@@ -145,7 +150,8 @@ def run(api, root, task, revision, question, answer, rubric, conditions, max_tok
     path = root / '可答性.json'
     require(path.is_file() and not path.is_symlink(), '请先在本题私有目录核实并保存可答性.json')
     coverage = read(path)
-    needs = verified_needs(upstream, task, question, answer, coverage=coverage, mcp_only=mcp_only)
+    needs = verified_needs(upstream, task, question, answer, rubric=rubric,
+                           coverage=coverage, mcp_only=mcp_only)
     coverage_plan(coverage, question, needs)
     api.research = search_provider(require_readers, mcp_only=mcp_only)
     expected = pilot_mcp.VERSION if mcp_only else pilot_research.COMBINED
