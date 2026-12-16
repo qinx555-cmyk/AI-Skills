@@ -19,7 +19,7 @@ from module_weight import ALLOWED_WEIGHTS
 from risk_rules import parse_rule
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "assets" / "1211-blank.xlsx"
-TEMPLATE_SHA256 = "44bf2f5259506881bb090ec9a54e5901e5f3a6672f52dc2472011ad0e12e5e76"
+TEMPLATE_SHA256 = "5fa48204c149fe291b1ff96cd9b7facbc3b35ec00bfc3ee6edd63f8e9cbefe87"
 DELIVERABLE = '["output.md"]'
 TYPES = ("T1_信息综合", "T2_方案设计", "T3_问题诊断", "T4_预测推断", "T5_决策支持")
 STANDARD_ID = re.compile(r"(S\d\d)-K\d\d(?:_K\d\d)*-(T\d)-\d{3}")
@@ -94,7 +94,7 @@ def _fixed_errors(base, sheet, editable):
             yield f"{sheet.title}!{where} 固定区或保留空白已变更"
 
 
-def _content_errors(tpl, book, last):
+def _content_errors(tpl, book, last, *, replay_pinned=False):
     home, task = book.worksheets
     base, blank = tpl.worksheets
     title = task.title
@@ -140,6 +140,9 @@ def _content_errors(tpl, book, last):
             yield f"{title}!B6 任务类型与题号不符"
         if i in (8, 9) and SCORE_TEXT.search(value):
             yield f"{title}!B{i} 混入判分条件，请移至明细 D/E"
+    scope, outline = (re.sub(r"\s+", "", str(task[key].value or "")) for key in ("B8", "B9"))
+    if not replay_pinned and scope and scope == outline:
+        yield f"{title}!B8 与 B9 相同，应分别写出范围和结论"
     if last < 12:
         yield f"{title}!A12 尚未填写考点"
     valid_risks = {base.cell(r, 1).value for r in (36, 37, 38)}
@@ -149,6 +152,13 @@ def _content_errors(tpl, book, last):
             yield f"{title}!A{i} 考点编号须为非空文本，评分行须连续"
         if task.cell(i, 6).value != DELIVERABLE:
             yield f"{title}!F{i} 必须为 {DELIVERABLE}"
+        passed, failed = (str(task.cell(i, j).value or "").strip() for j in (4, 5))
+        if not replay_pinned and passed and passed == failed:
+            yield f"{title}!D{i} 与 E{i} 相同，无法区分通过和失分"
+        if not replay_pinned and not str(task.cell(i, 2).value).startswith(("K_", "L_")):
+            rest = re.sub(r"“[^“”]+”", "", passed)
+            if "“" in rest or "”" in rest or re.search(r"“\s*”", passed):
+                yield f"{title}!D{i} 事实引号未成对或为空"
         risk = _text(task.cell(i, 9).value)
         try:
             parse_rule(_text(task.cell(i, 5).value), risk, f"{title}!E{i}（I{i}）")
@@ -169,7 +179,7 @@ def _content_errors(tpl, book, last):
             yield f"{title}!B5 未指定调用，不能设置 K 考点"
 
 
-def validate_template(path):
+def validate_template(path, *, replay_pinned=False):
     """逐格比较模板。计分、判据、K 分档等仍由既有审计独立处理。"""
     from template_layout import layout_errors
     # 这些部件可能在读取工作簿时被忽略。模板无任何此类附件。
@@ -191,12 +201,30 @@ def validate_template(path):
         if len(used) != last - 11:
             gap = next(r for r in range(12, last) if r not in used)
             raise ValueError(f"{task.title}!A{gap} 不是有效考点，评分行须连续。请检查末行 {last} 的残留内容。")
-        errors = list(_content_errors(tpl, book, last))
+        # 历史清单还会独立校验整表摘要。仅在内存中匹配旧模板的首页分隔位置。
+        if replay_pinned and home.freeze_panes == "A4":
+            tpl.worksheets[0].freeze_panes = "A4"
+        errors = list(_content_errors(tpl, book, last, replay_pinned=replay_pinned))
         errors.extend(layout_errors(tpl, book, last))
         if errors:
             raise ValueError("1211 白名单检查未通过\n" + "\n".join(errors[:25]) +
                              (f"\n共 {len(errors)} 项" if len(errors) > 25 else ""))
 
+
+def _writing_notes(task):
+    """汇总供制表者回看的位置。方法题、条件项、可选分支仍须按原问判断。"""
+    quotes, omissions = [], []
+    for i, row in enumerate(task.iter_rows(min_row=12, max_col=5, values_only=True), 12):
+        if not row[0] or str(row[1]).startswith(("K_", "L_")):
+            continue
+        if "“" not in str(row[3]):
+            quotes.append(f"D{i}")
+        if not re.search(r"漏|缺|未|无|不含|没有|只写|仅写|未能", str(row[4])):
+            omissions.append(f"E{i}")
+    if quotes:
+        yield "核对专业项中的事实是否已用双引号标明，方法或开放方案按题意判断 " + "、".join(quotes)
+    if omissions:
+        yield "核对必要事实漏答时是否可判，避免误伤任选项 " + "、".join(omissions)
 
 def check_workbook(path, k_weight=None):
     """新表白名单和数值审计，不执行公式或代替独立终审。"""
@@ -207,6 +235,8 @@ def check_workbook(path, k_weight=None):
             closing(load_workbook(path, read_only=True, data_only=True)) as cache, \
             redirect_stdout(report):
         status = audit(book, cache, None, review_log=review, k_weight=k_weight)
+        if not status:
+            review.extend(_writing_notes(book.worksheets[1]))
     if status:
         raise ValueError("\n".join(line for line in report.getvalue().splitlines()
                                    if line.startswith("错误")) or "工作簿结构或数据错误")

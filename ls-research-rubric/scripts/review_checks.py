@@ -34,17 +34,147 @@ def content_key(text):
     return ''.join(unicodedata.normalize('NFKC', text).split())
 
 
-def adjudication(a, att, draft_paths, ruling_path, review_path, read, fields):
-    """将独立裁决逐项对到三稿、定稿及终审者另列的争议。"""
+FREE = {'A1', 'A2', 'A3'}
+STANDARD = {'B1', 'B2', 'B3'}
+STEPS = {f'S{i:02d}' for i in range(1, 13)}
+SPECIALISTS = {'C1', 'C2', 'C3'}
+
+
+def exact_keys(value, expected, message):
+    require(isinstance(value, dict) and value.keys() == set(expected), message)
+
+
+def research_note(text):
+    return (isinstance(text, str) and content_key(text).casefold().strip('。.!！') not in
+            {'', '-', '无', '略', '同上', '不适用', '完成', '已完成', '已核', '已核实', '待核',
+             '未核', '未完成', 'ok', 'todo', 'tbd', 'n/a'})
+
+
+def research_trace(row, label, fields):
+    events = row.get('trace')
+    require(isinstance(events, list) and events, label + ' 缺实际查证记录')
+    for event in events:
+        require(isinstance(event, dict), label + ' 查证记录格式不符')
+        fields(event, 'tool query result')
+        require(research_note(event['result']), label + ' 需记录实际结果或无命中范围')
+
+
+def six_drafts(a, drafts, fields):
+    research = a['production'].get('research')
+    exact_keys(research, drafts, '每份原稿须有本人的研究记录')
+    roles = set()
+    for writer, item in research.items():
+        require(isinstance(item, dict), writer + ' 缺研究记录')
+        fields(item, 'role')
+        role = item['role']
+        require(role in FREE | STANDARD and role not in roles, '六个作答席位须各有一份独立稿')
+        roles.add(role)
+        coverage = item.get('coverage')
+        exact_keys(coverage, a['requirements'], role + ' 未逐问覆盖整题')
+        for key, quote in coverage.items():
+            require(isinstance(quote, str) and quote.strip() and quote in drafts[writer],
+                    role + ' ' + key + ' 缺本稿对应原句')
+        research_trace(item, role, fields)
+        if role in FREE:
+            require('steps' not in item, role + ' 自由组不能套用标准组步骤表')
+            continue
+        steps = item.get('steps')
+        exact_keys(steps, STEPS, role + ' 标准作答须逐项记录十二步')
+        fields(steps, ' '.join(sorted(STEPS)))
+        outcomes = {content_key(value).casefold() for value in steps.values()}
+        require(len(outcomes) > 1 and all(map(research_note, steps.values())),
+                role + ' 标准步骤须给出实质产物或不适用理由')
+
+
+def supplementary(a, att, drafts, ruling, initial, reports, fields):
+    """初裁固定派题，三份原报告各自对到同一裁决者的逐项处置。"""
+    prod = a['production']
+    fields(att, 'workflow_check')
+    require(research_note(att['workflow_check']), '终审须实查六答一裁与专项补查')
+    six_drafts(a, drafts, fields)
+    require(isinstance(initial, dict) and all(initial.get(k) == ruling[k] for k in
+            ('task_id', 'revision', 'judge', 'draft_sha256')) and
+            all(initial.get(k) == a[k] for k in ('question', 'cutoff')),
+            '初裁与题面、截止日、裁决者或原稿摘要不符')
+    fields(initial, 'answer conditions')
+    require(research_note(initial['answer']) and research_note(initial['conditions']), '初裁缺正文或共同条件')
+    exact_keys(initial.get('matrix'), a['requirements'], '初裁缺逐问覆盖与缺口分析')
+    for row in initial['matrix'].values():
+        require(isinstance(row, dict), '初裁缺独立拆题与六稿比较')
+        fields(row, 'baseline assessment')
+        require(research_note(row['baseline']) and research_note(row['assessment']), '初裁缺逐问分析')
+    exact_keys(initial.get('tasks'), SPECIALISTS, '初裁须分别派出三项补查')
+    require(ruling.get('initial_sha256') == prod['initial']['sha256']
+            and ruling.get('answer_sha256') == a['review']['sha256'],
+            '最终裁决未绑定初裁与待发答案')
+    exact_keys(ruling.get('supplements'), SPECIALISTS, '最终裁决未覆盖三份专项报告')
+    authors = set(map(identity, a['authors']))
+    occupied = {identity(prod['judge']), *map(identity, drafts)}
+    focuses, briefs = set(), set()
+    for slot, task in initial['tasks'].items():
+        require(isinstance(task, dict), slot + ' 缺补查任务')
+        fields(task, 'writer focus brief risk')
+        require(all(research_note(task[k]) for k in ('focus', 'brief', 'risk')), slot + ' 缺具体补查任务')
+        who = identity(task['writer'])
+        require(who in authors - occupied, '三名补查者须分别登记，且不能兼任起草或裁决')
+        occupied.add(who)
+        focus, brief = (content_key(task[k]).casefold() for k in ('focus', 'brief'))
+        require(focus not in focuses and brief not in briefs, '三项补查方向和任务不能重复')
+        focuses.add(focus)
+        briefs.add(brief)
+        needs = task.get('requirements')
+        require(isinstance(needs, list) and needs and all(isinstance(q, str) and
+                q in a['requirements'] for q in needs) and len(set(needs)) == len(needs),
+                slot + ' 补查未对应有效小问')
+        report = reports[slot]
+        require(isinstance(report, dict) and report.get('slot') == slot
+                and all(report.get(k) == a[k] for k in ('task_id', 'revision'))
+                and all(report.get(k) == task[k] for k in ('writer', 'brief')),
+                slot + ' 报告与初裁派题不符')
+        fields(report, 'limits')
+        require(research_note(report['limits']), slot + ' 缺实际补查范围及局限')
+        research_trace(report, slot, fields)
+        findings = report.get('findings')
+        require(isinstance(findings, dict) and findings, slot + ' 缺补查发现或无新增说明')
+        decision = ruling['supplements'][slot]
+        require(isinstance(decision, dict) and
+                decision.get('report_sha256') == prod['supplements'][slot]['sha256'],
+                slot + ' 最终裁决未绑定专项报告')
+        exact_keys(decision.get('decisions'), findings, slot + ' 未逐项处置补查结果')
+        for key, finding in findings.items():
+            row = decision['decisions'][key]
+            require(key.strip() and research_note(finding) and isinstance(row, dict),
+                    slot + ' 缺发现或处置内容')
+            fields(row, 'action reason')
+            require(row['action'] in ('补入', '修正', '维持', '舍弃') and
+                    research_note(row['reason']) and
+                    content_key(row['reason']) not in {content_key(finding), row['action']},
+                    slot + ' 补查须有明确取舍与依据')
+            links = row.get('claim_ids', [])
+            require(isinstance(links, list) and all(isinstance(c, str) and c in a['claims']
+                    for c in links) and len(set(links)) == len(links)
+                    and (links or row['action'] in ('维持', '舍弃')),
+                    slot + ' 采纳补查须关联定稿主张')
+
+
+def adjudication(a, att, draft_paths, ruling_path, review_path, read, fields, root):
+    """将独立裁决逐项对到原稿、定稿及终审者另列的争议。"""
     prod = a['production']
     hashes = {writer: ref['sha256'] for writer, ref in prod['drafts'].items()}
     paths = [*draft_paths.values(), ruling_path, review_path]
-    require(len({(p.stat().st_dev, p.stat().st_ino) for p in paths}) == 5,
-            '三稿、裁决与终审不可共用同一文件')
+    if len(draft_paths) == 6:
+        exact_keys(prod.get('supplements'), SPECIALISTS, '须有三份独立专项报告')
+        require(isinstance(prod.get('initial'), dict), '缺少初裁记录')
+        initial = attachment(root, prod['initial'], '初裁')
+        reports = {slot: attachment(root, ref, slot + ' 专项报告')
+                   for slot, ref in prod['supplements'].items()}
+        paths.extend([initial, *reports.values()])
+    require(len({(p.stat().st_dev, p.stat().st_ino) for p in paths}) == len(paths),
+            '原稿、裁决、专项报告与终审不可共用同一文件')
     texts = {p: p.read_text(encoding='utf-8-sig') for p in paths}
     fingerprints = {content_key(t) for t in texts.values()}
-    require('' not in fingerprints and len(fingerprints) == 5,
-            '三稿、裁决与终审内容为空或重复，不能另存同一材料')
+    require('' not in fingerprints and len(fingerprints) == len(paths),
+            '原稿、裁决、专项报告与终审内容为空或重复，不能另存同一材料')
     drafts = {writer: texts[path] for writer, path in draft_paths.items()}
     try:
         ruling = read(ruling_path)
@@ -52,7 +182,10 @@ def adjudication(a, att, draft_paths, ruling_path, review_path, read, fields):
         raise ValueError('裁决须为含逐项取舍理由的独立 JSON 记录') from exc
     require(isinstance(ruling, dict) and ruling.get('task_id') == a['task_id']
             and ruling.get('revision') == a['revision'] and ruling.get('judge') == prod['judge']
-            and ruling.get('draft_sha256') == hashes, '裁决与题号、版本、裁决者或三稿摘要不符')
+            and ruling.get('draft_sha256') == hashes, '裁决与题号、版本、裁决者或原稿摘要不符')
+    if len(draft_paths) == 6:
+        supplementary(a, att, drafts, ruling, read(initial),
+                      {k: read(p) for k, p in reports.items()}, fields)
     decisions = ruling.get('claims')
     require(isinstance(decisions, dict) and decisions.keys() == a['claims'].keys(),
             '裁决未逐项覆盖定稿主张')
@@ -75,6 +208,7 @@ def adjudication(a, att, draft_paths, ruling_path, review_path, read, fields):
         decision(decisions[key], ('保留', '修正', '补入'), key, claim['evidence_ids'])
         require(content_key(decisions[key]['reason']) != content_key(claim['quote']),
                 key + ' 裁决理由不能只抄定稿原句')
+    discarded_evidence = set()
     for key, row in disputes.items():
         require(key.strip() and isinstance(row, dict), '争议缺编号或裁决记录')
         fields(row, 'writer quote')
@@ -87,9 +221,12 @@ def adjudication(a, att, draft_paths, ruling_path, review_path, read, fields):
                  a['claims'][claim]['evidence_ids'] if claim is not None else a['evidence'])
         require(content_key(row['reason']) != content_key(row['quote']),
                 key + ' 缺争议原句的取舍理由')
+        if claim is None:  # 仅限已核实的“舍弃”争议，不能据此给定稿主张补证。
+            discarded_evidence.update(row['evidence_ids'])
+    return discarded_evidence
 
 
-def independent(a, root, read, fields, basis):
+def independent(a, root, read, fields, basis, *, allow_legacy_synthesis=False):
     review = a['review']
     fields(review, 'evidence evidence_sha256')
     path = attachment(root, {'path': review['evidence'], 'sha256': review['evidence_sha256']},
@@ -108,25 +245,30 @@ def independent(a, root, read, fields, basis):
                 key + ' 独立拆题缺题面原句')
     require(att['claims'] == {k: v['quote'] for k, v in a['claims'].items()},
             '终审逐条反查的主张与交接内容不一致')
-    require(a.get('mode') in ('direct', 'synthesis', 'reuse'), '须明确直接解答、三答一裁或复用')
+    require(a.get('mode') in ('direct', 'synthesis', 'reuse'), '须明确直接解答、六答一裁或复用')
+    discarded_evidence = set()
     if a['mode'] == 'synthesis':
         fields(att, 'counter_search')
         prod = a['production']
         drafts = prod['drafts']
-        require(isinstance(drafts, dict) and len(drafts) == 3, '须有三份独立完整稿')
+        # 仅带事前冻结号、原清单及其独立摘要的重放允许旧格式。新制不得退回旧制。
+        legacy = (allow_legacy_synthesis and isinstance(drafts, dict) and len(drafts) == 3
+                  and not {'research', 'initial', 'supplements'}.intersection(prod))
+        require(isinstance(drafts, dict) and (legacy or len(drafts) == 6), '须有六份独立完整稿')
         authors = {identity(x) for x in a['authors']}
         judge = identity(prod['judge'])
         writers = {identity(x) for x in drafts}
-        require(len(writers) == 3 and writers <= authors and judge in authors - writers,
-                '三稿作者、裁决者必须列入制作方且互异')
+        require(len(writers) == len(drafts) and writers <= authors and judge in authors - writers,
+                '原稿作者、裁决者必须列入制作方且互异')
         paths = {x: attachment(root, ref, '独立稿 ' + x) for x, ref in drafts.items()}
-        require(len({ref['sha256'] for ref in drafts.values()}) == 3,
-                '三份独立稿重复，请核对含各自身份和来源的原始交卷记录')
+        require(len({ref['sha256'] for ref in drafts.values()}) == len(drafts),
+                '独立稿重复，请核对含各自身份和来源的原始交卷记录')
         ruling = attachment(root, prod['ruling'], '裁决')
-        adjudication(a, att, paths, ruling, path, read, fields)
+        discarded_evidence = adjudication(a, att, paths, ruling, path, read, fields, root)
     elif a['mode'] == 'reuse':
         fields(att, 'prior_version reuse_check')
     require(att.get('basis_sha256') == basis, '终审依据缺失或已变更，须回查证据版本、主张映射和复算输入后重审')
+    return discarded_evidence
 
 
 NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)')
@@ -208,6 +350,38 @@ def check_fraction(excerpt, positions, label):
         require(len(positions[0] | positions[1]) >= 2, label + ' 分子和分母不能共用同一个数字位置')
 
 
+UNITLESS = {'1', '无量纲', '无单位', '无', 'unitless'}
+# 仅对明示、可直接按十进制换算的单一单位求无量纲比值，大小写有意义。
+RATIO_SCALES = (
+    {'kg': 3, 'g': 0, 'mg': -3, 'μg': -6, 'ug': -6, 'ng': -9, 'pg': -12},
+    {'L': 0, 'mL': -3, 'μL': -6, 'uL': -6, 'nL': -9},
+)
+
+
+def ratio_exponent(inputs, output):
+    """返回分子换成分母单位所需的十次幂。显式商单位保留原数。"""
+    def key(unit):
+        return normalized(unit).strip().replace('µ', 'μ')
+
+    top, bottom = (key(row.get('unit', '')) for row in inputs)
+    unit = key(output)
+    if unit in UNITLESS or unit == '倍':
+        if top == bottom:
+            return 0
+        for scales in RATIO_SCALES:
+            if top in scales and bottom in scales:
+                return scales[top] - scales[bottom]
+    elif unit not in ('%', '‰', '‱'):
+        # 8 mg / 40 kg = 0.2 mg/kg，与无量纲的 0.0000002 不同。
+        if not top and not bottom:  # 表头单位仍交独立审阅者核实。
+            return 0
+        if top and not bottom and unit == top:
+            return 0
+        if top and bottom and '/' not in bottom and re.sub(r' */ *', '/', unit) == f'{top}/{bottom}':
+            return 0
+    raise ValueError('比值的输入和输出单位不能直接核对，须核实单位并改用 op=external 独立复算')
+
+
 def calculate(item, evidence, root, fields, *, captures=None, body=None):
     calc = item['calculation']
     require(isinstance(calc, dict), '独立复算须记录原数、算法与结果')
@@ -217,7 +391,7 @@ def calculate(item, evidence, root, fields, *, captures=None, body=None):
         require(calc['unit'] == '%' and located_numbers(result, item['quote'], unit='%', context=body),
                 '百分数与单位不符')
     else:
-        unit = '' if calc['unit'] in ('1', '无量纲', '无单位', '无', 'unitless') else calc['unit']
+        unit = '' if calc['unit'] in UNITLESS else calc['unit']
         require(located_numbers(result, item['quote'], context=body, unit=unit),
                 '复算结果或单位与答案原句不符')
     if calc['op'] == 'external':
@@ -267,7 +441,8 @@ def calculate(item, evidence, root, fields, *, captures=None, body=None):
                 expected = values[0] - values[1]
             else:
                 require(values[1] != 0, '分母为零')
-                expected = values[0] / values[1]
+                shift = ratio_exponent(inputs, calc['unit']) if op == 'ratio' else 0
+                expected = values[0].scaleb(shift) / values[1]
                 if op == 'percent':
                     expected *= 100
             expected = expected.quantize(Decimal(1).scaleb(-places), rounding='ROUND_HALF_UP')
