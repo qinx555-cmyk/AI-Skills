@@ -1,18 +1,14 @@
-# 正确变体、归因与复判
+# 正确变体、归因和复判
 
-适用于新制或实质改版的 1211 验收。按[双向核查](trace.md#必要条件与其他可接受答案)、[逐项试判](validation.md)和[三卷试答](model-pilot.md)顺序执行。记录放在本地验收材料中，保留原始答卷和判票。试答者看不到台账、对照或预期。其他模板沿用同一判断原则，不更改模板。
+## 校准
 
-## 1. 先验证什么该得分
+从题面独立列最低答案，再核 handoff、claims、openness。fairness.handoff_check 记录原问、目标、难点、工具、隐含要求与捷径。实测上游 minimum_answer 原文全过且无风险，全文与 base 或 variant 一致可复用，否则填 fairness.minimum。每专业项实测删除、正确变体、单处实质错答，先记预期再按[三票校准](judge-reliability.md)实判，连扣另做反向对照。条件写在可见 D/E，背景不计。
 
-从题面独立写出最低合格答案，再对照上游 `handoff`、`claims` 和 `openness`。在 `fairness.handoff_check` 中说明原问、能力、难点和工具限制如何对应可见判据，是否出现额外任务或可利用的捷径。上游 `minimum_answer` 须用原文整卷实测，各项合格且无封顶。已有 `base` 或 `variant` 全文相同时复用，否则填写同格式的 `fairness.minimum`。每条通过条件都要回指明问、无法删去的必要条件或已触发的条件。背景不能混入通过要求。条件性要求在 D、E 两列都写明适用范围，不能靠 G 列、批注或隐藏定稿补条件。可接受的替代路线逐条实测，未选用某条路线不影响其他合格答法。
+用 `python3 -B scripts/prepare_checks.py --variant context` 取[整卷](acceptance-record.md)草稿，按以下类型替换 context。fairness 内
 
-每个专业考点保留原有删除卷，再作两种测试。第一种让正确答案换个说法，核实仍得分。第二种只引入一处实质错误，核实只损失相应成果，风险另按现行标准验证。构造完整答卷，先记预期，再按[三位 AI Judge 的校准说明](judge-reliability.md)独立盲判。每对只改变一个因素。如有连带失分，按[边界记录](boundary-record.md)另做反向对照。用以下字段写入验收记录根级 `fairness`。
-
-- `rows` 恰好覆盖全部专业考点。每项 `basis` 说明最低充分条件，`tests` 把适用类型映射到 `cases` 中的对照编号，同类多组时可写编号数组。至少实测一类。`skip` 逐类解释剩余类型为何不适用，不得因暂时没做而跳过。`wrong` 是实质错误整卷，与 `checks` 中的 `negative` 删除卷区分。
-- `cases` 的每组含 `kind、reason、base、variant`。后两者为原合格卷与变化后的合格卷，均应全项通过、无封顶。可跨行复用同一组，不能把同一变化当作不同类型。两卷和 `wrong` 均沿用 `submission、edit、evidence、expected、actual、expected_hits、hits、final` 等试判字段和原有轨迹规定。风险触发另附 `hit_quotes`。`expected` 和 `actual` 用按表行序排列的逐项判定位串。
-- 上游 D 分支涉及条件性主张时，`rows` 对应行的 `conditions` 以这些主张 ID 为键，`pass_quote` 和 `fail_quote` 分别摘取关联 D 和 E 分支中写明适用前提的原句，同时实测 `inactive`。
-- `alternatives` 按上游存在替代路径的小问编号登记，保持各问的路线顺序。每条填 `answer`（上游原文）、`id`（对应专业考点）、`kind`（已测试类型）、`quote`（通过卷原句）和 `reason`（条件与证据如何相符）。同类多组时用 `ref` 指明对照编号。每条路径都要在整卷验证所有受影响项。
-- 独立终审者在 `review.fairness_check` 写明实际检查了哪条最低合格边界、什么变化可能误扣，以及如何核实。
+- rows 覆盖全部专业 ID，basis 写最低条件。tests 每适用类型映射 cases 编号或数组，至少一类。其他每类用 skip 具体解释。wrong 为实质错误卷，区别于 checks.negative 删除卷。
+- cases 每组 kind、reason、base、variant，只改一个因素，前后整卷均全过无风险。可跨行复用同一变化，不得当成不同类型。条件主张按 ID 在 rows 的 conditions 写 pass_quote、fail_quote 引自关联 D/E 的触发前提，并测 inactive。
+- alternatives 按原小问及顺序，逐条登记上游 answer 原文、专业 id、kind、合格卷 quote 和证据适用 reason，同类多组用 ref 指明。各路径整卷核全部影响，review.fairness_check 记误伤边界与独立复核。
 
 | 类型 | 单一变化和复核重点 |
 |---|---|
@@ -24,9 +20,9 @@
 | `method` | 换合理解法，含在证据允许时作有边界的否定或不确定判断 |
 | `inactive` | 换成不触发该前提的合格路径，查是否仍被强求原路径细节 |
 
-## 2. 锁票后检查每一处失分
+## 九票锁定后逐项检查
 
-三份独立原卷的九张初判锁定并逐卷核实争议后，按[试答说明](model-pilot.md)运行 `inspect_pilot.py`。逐卷记录 `pilot.trials[].losses`，键恰为本卷汇总判定为 0 的考点。无失分写 `{}`，K 待核不计失分。每项写 `cause、evidence、reason`。先分清以下原因，允许同一考点在三卷中有不同原因。
+运行 `python3 -B scripts/inspect_pilot.py 验收记录.json`。另可用 `python3 -B scripts/prepare_checks.py --locked 验收记录.json` 按票据生成待查清单，by_paper 仅作定位。每卷 losses 恰含全部零分 ID，逐填 cause、evidence、reason，无则空对象。K 待核不算零分。
 
 | 代码 | 查证和处置 |
 |---|---|
@@ -39,14 +35,11 @@
 | G 环境限制 | 只接受有回执证实的单卷限制。填 `scope=local`、`event` 和 `impact`，说明如何影响本项。全体不可答退回工具条件或题面，单卷环境受限也不能据此认定能力不足 |
 | H 暂无法判断 | 登记待核，补证或独立裁决，暂缓放行 |
 
-保留各版原因与处置记录。C、D、E、F、H 未解决时写入相应 `issues` 并停止冻结。解决后按实际判定重建当前卷的失分表，已改为通过的项保留原票和改判记录。不得只更换原因代码清空问题。
+C–F、H 未解决前记 issues 并停止冻结。解决后重建当前失分表，保留各版本和原票。环境事件填 environment_check，G 必须有本卷 unavailable、error、budget、truncated、cutoff 对应事件。主动未查、无效查询及未命中本身不证明故障。多处失分写 dependency_check，逐个修复看其他失分是否独立，可疑连扣记 linked 及反向试验。
 
-- 脚本列出环境事件时填本卷 `environment_check`，区分主动未查、无结果、无法读取、服务错误、预算用尽和输出截断。G 的 `event` 须与本卷 `unavailable、error、budget、truncated、cutoff` 之一对应。未检索、查询无效或没有命中本身不足以证明工具故障。
-- 同卷多项失分时填 `dependency_check`。将原始错误逐个修复，核对其他扣分是否仍能独立成立。对同一原因导致的可疑连扣，在相关行填 `linked` 并保留反向试验。
+## 跨卷核查
 
-## 3. 逐项跨卷反查
-
-`pilot.crosscheck` 以全部考点为键，含 K、L。每项写 `signals`（照录脚本重算的信号数组）、`flags`（独立阅读识别的语义异常数组，无则 `[]`）和 `finding`（原卷、证据、原判与结论）。逐条查缺陷，不以票数判断能力。
+pilot.crosscheck 按全部 ID 含 K/L 写脚本 signals、独立发现 flags（无则空数组）、finding（原卷、证据、原判和结论）。
 
 | 信号 | 追加核验 |
 |---|---|
@@ -61,8 +54,6 @@
 
 凡另发现异常，或出现 `all_fail、two_fail、dispute、cap` 中任一项，独立审阅者即使同意所有原判也要分别填写 `support`（支持给分的最强理由）、`against`（支持扣分的最强理由）、`decision`（原句、证据、判据及裁决）、`control` 和 `outcome`。专业项 `control` 取本行实测的正确变体类型，承接争议取 `context`。K、L 写实际轨迹或表达对照。不能编造不存在的反证，查无依据时记录排查的具体解释和排除理由。
 
-## 4. 复验后再放行
+## 复验后再放行
 
 `outcome` 仅在核实后写 `confirmed` 或 `regraded`。改判须保留异于最终判定的原票，另在 `replay` 记录原判、改判、受影响卷及分数变化。仅判卷错误复判原卷。题面、定稿、规则或工具实质变化按[退回流程](release.md#recheck)另建版本，先回放旧卷和新增反例，再按新版重新抽三卷试答。未决问题保存在本卷、`pilot.issues` 和总记录，全部核结后分别写空数组。终审在 `review.pilot_check` 写明试图推翻的判定、原始证据、复验结果和剩余边界。
-
-`inspect_pilot.py` 只生成清单。`check_release.py` 核查完整性、引用、判分一致性和留证。证据是否充分、两句是否等义、不同扣分是否独立，均须审阅者读原文裁决。
