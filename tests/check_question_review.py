@@ -16,10 +16,16 @@ def digest(path):
 
 
 class TestQuestionReview(unittest.TestCase):
+    task = "S03-K01-T1-001"
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        self.registration = dict(scene="S03", skills=["K01"], task_type="T1", serial="001",
+                                 type_reason="按样表综合两项记录", source="合成任务目录第1项")
+        (self.root / "task_identity.json").write_text(
+            json.dumps(self.registration, ensure_ascii=False), encoding="utf-8")
         self.original = self.root / "original.txt"
         self.question = self.root / "question.txt"
         self.original.write_text("两地报告率差多少，能否归因？", encoding="utf-8")
@@ -52,7 +58,7 @@ class TestQuestionReview(unittest.TestCase):
             json.dumps(self.records[role], ensure_ascii=False), encoding="utf-8")
 
     def check(self):
-        return validate(self.original, self.question, self.root, ["test-a", "test-b"])
+        return validate(self.original, self.question, self.root, ["test-a", "test-b"], task=self.task)
 
     def test_matching_reviews(self):
         self.assertEqual(self.check(), digest(self.question))

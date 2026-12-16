@@ -64,10 +64,10 @@ class RiskRelease(unittest.TestCase):
 
     def test_distinct_papers_and_anchored_sections(self):
         r, risk = self.sample()
-        risk["ordinary"]["submission"] = r["checks"]["A1"]["negative"]["submission"]
+        risk["ordinary"]["submission"] = r["checks"][fx.C001]["negative"]["submission"]
         self.reject(r)
         r, _ = self.sample()
-        links = r["checks"]["A1"]["links"]["E"]
+        links = r["checks"][fx.C001]["links"]["E"]
         links[0]["fragment"] += "\n" + links.pop(1)["fragment"]
         self.reject(r)
 
@@ -95,8 +95,8 @@ class RiskRelease(unittest.TestCase):
                 self.reject(r)
 
     def test_hit_quotes(self):
-        for quotes in (None, {}, {"A2": "甲为蓝"}, {"A1": ""}, {"A1": "甲为黄"},
-                       {"A1": "甲为蓝", "A2": "乙为绿"}):
+        for quotes in (None, {}, {fx.C002: "甲为蓝"}, {fx.C001: ""}, {fx.C001: "甲为黄"},
+                       {fx.C001: "甲为蓝", fx.C002: "乙为绿"}):
             with self.subTest(quotes=quotes):
                 r, risk = self.sample()
                 if quotes is None:
@@ -106,17 +106,17 @@ class RiskRelease(unittest.TestCase):
                 self.reject(r)
         with self.subTest(multi="missing one quote"):
             r, _ = self.sample()
-            del r["multi_risk"][0]["hit_quotes"]["A2"]
+            del r["multi_risk"][0]["hit_quotes"][fx.C002]
             self.reject(r)
         with self.subTest(no_hit="extra quote"):
             r, risk = self.sample()
-            risk["ordinary"]["hit_quotes"] = {"A1": "甲为绿"}
+            risk["ordinary"]["hit_quotes"] = {fx.C001: "甲为绿"}
             self.reject(r)
 
     def test_ordinary_does_not_cap(self):
         r, risk = self.sample()
-        risk["ordinary"].update(hits=["A1"], expected_hits=["A1"], final=risk["severe"]["final"],
-                                hit_quotes={"A1": "甲为绿"})
+        risk["ordinary"].update(hits=[fx.C001], expected_hits=[fx.C001], final=risk["severe"]["final"],
+                                hit_quotes={fx.C001: "甲为绿"})
         self.reject(r)
 
     def test_severe_must_hit(self):
@@ -137,7 +137,7 @@ class RiskRelease(unittest.TestCase):
         with self.subTest(missing="new quote"):
             r, risk = self.sample()
             # 引文确实存在于整卷，但只存在于保留的正确正文。
-            risk["append"]["hit_quotes"] = {"A1": "甲为红"}
+            risk["append"]["hit_quotes"] = {fx.C001: "甲为红"}
             self.reject(r)
 
     def test_matches_align_with_correct_section(self):
@@ -146,7 +146,7 @@ class RiskRelease(unittest.TestCase):
                               ("negative", "001"), ("severe", "01"), ("ordinary", None)):
             with self.subTest(target=target, marks=wrong):
                 r, risk = self.sample()
-                case = r["checks"]["A1"]["negative"] if target == "negative" else risk[target]
+                case = r["checks"][fx.C001]["negative"] if target == "negative" else risk[target]
                 if wrong is None:
                     del case["risk_matches"]
                 else:

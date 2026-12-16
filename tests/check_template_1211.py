@@ -18,7 +18,7 @@ from template_1211 import check_workbook, new_workbook, validate_template
 
 
 HOME = "Rubrics说明"
-TASK = "S01-K01-T1-001"
+TASK = "S03-K01-T1-001"
 OUTPUT = '["output.md"]'
 
 
@@ -36,7 +36,7 @@ def populate(book):
     for row, value in {
         2: "样表中的产品代号",
         3: "根据所给样表写出甲产品的代号。",
-        4: "S01_市场与情报分析、管线监测和证据综合",
+        4: "S03_合成场景",
         5: "未指定",
         6: "T1_信息综合",
         8: "限所给样表的甲产品一行。",
@@ -44,12 +44,12 @@ def populate(book):
     }.items():
         task[f"B{row}"] = value
     rows = [
-        ("A1", str(home["A20"].value), "甲产品代号", "说明甲产品代号为 X7。",
+        (f"{TASK}-C001", str(home["A20"].value), "甲产品代号", "说明甲产品代号为 X7。",
          code_failure("甲", "X7", "X8"), OUTPUT, "甲的代号为 X7。", "合成样表第 1 行", "核心实体错误"),
-        ("L1", str(home["A31"].value), "表达清晰度和条理性", "指代清楚。", "指代不明。", OUTPUT),
-        ("L2", str(home["A31"].value), "缩写和术语解释", "术语首次出现时有解释或使用通俗说法。",
+        (f"{TASK}-C002", str(home["A31"].value), "表达清晰度和条理性", "指代清楚。", "指代不明。", OUTPUT),
+        (f"{TASK}-C003", str(home["A31"].value), "缩写和术语解释", "术语首次出现时有解释或使用通俗说法。",
          "关键术语含义不明。", OUTPUT),
-        ("L3", str(home["A31"].value), "结构化文字表达", "各主题界限清晰。", "主题混杂。", OUTPUT),
+        (f"{TASK}-C004", str(home["A31"].value), "结构化文字表达", "各主题界限清晰。", "主题混杂。", OUTPUT),
     ]
     for n, row in enumerate(rows, 12):
         for col, value in enumerate(row, 1):
@@ -89,14 +89,14 @@ class TestTemplate1211(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, fields.get(address, address)):
                     check_workbook(path)
 
+    def cli(self, *args, script="template_1211.py"):
+        return subprocess.run([sys.executable, "-B", str(SCRIPTS / script), *args],
+                              cwd=self.root, capture_output=True, text=True, timeout=30)
+
     def test_init_and_check(self):
         """从任意工作目录调用命令行，核对模板定位、改名、统计引用和退出码。"""
-        def cli(*args):
-            return subprocess.run([sys.executable, "-B", str(SCRIPTS / "template_1211.py"), *args],
-                                  cwd=self.root, capture_output=True, text=True, timeout=30)
-
         path = self.root / "命令行.xlsx"
-        result = cli("init", TASK, path)
+        result = self.cli("init", TASK, path)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with closing(load_workbook(path, rich_text=True)) as book:
             self.assertEqual(book.sheetnames, [HOME, TASK])
@@ -110,17 +110,85 @@ class TestTemplate1211(unittest.TestCase):
                 self.assertIn(TASK, book[HOME][f"D{n}"].value)
             populate(book)
             book.save(path)
-        result = cli("check", path)
+        result = self.cli("check", path)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         saved = path.read_bytes()
-        self.assertNotEqual(cli("init", TASK, path).returncode, 0)
+        self.assertNotEqual(self.cli("init", TASK, path).returncode, 0)
         self.assertEqual(path.read_bytes(), saved)
         with closing(load_workbook(path, rich_text=True)) as book:
             book[TASK]["J12"] = "预填通过"
             book.save(path)
-        result = cli("check", path)
+        result = self.cli("check", path)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_identity_file_and_numbered_rows(self):
+        identity = self.root / "题号登记.json"
+        identity.write_text('{"scene":"S03","skills":["K01"],"task_type":"T1","serial":"001",'
+                            '"source":"合成任务目录第1项","type_reason":"按样表综合两项记录"}', encoding="utf-8")
+        path = self.root / "按登记新建.xlsx"
+        result = self.cli("init", TASK, path, "--count", "4", "--identity", identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with closing(load_workbook(path)) as book:
+            task = book[TASK]
+            self.assertEqual([task[f"B{i}"].value for i in (4, 5, 6)], [None, None, "T1_信息综合"])
+            self.assertEqual([task[f"A{i}"].value for i in range(12, 17)],
+                             [f"{TASK}-C00{i}" for i in range(1, 5)] + [None])
+            self.assertTrue(all(c.value is None for row in task.iter_rows(min_row=12, min_col=2) for c in row))
+        result = self.cli("check", self.good, "--identity", identity)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        wrong = self.root / "冲突不能生成.xlsx"
+        result = self.cli("init", "S03-K01-T1-002", wrong, "--identity", identity)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(wrong.exists())
+        identity.write_text(identity.read_text(encoding="utf-8").replace('"001"', '"002"'), encoding="utf-8")
+        for result in (self.cli("check", self.good, "--identity", identity),
+                       self.cli(self.good, "--identity", identity, script="audit_1211.py")):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_invalid_task_and_criterion_ids(self):
+        for value in ("任意题号", "S03-K01-T1-01", "S03-K1-T1-001", "S03-K01-T6-001",
+                      "S03-K01_K02_K03_K04_K05_K06-T1-001", " " + TASK, TASK + " "):
+            with self.subTest(task_id=value), self.assertRaises(ValueError):
+                new_workbook(value)
+        self.reject_cells(TASK, [
+            ("A12", "C001"), ("A12", f"{TASK}-C000"), ("A12", f"{TASK}-C01"),
+            ("A12", f"{TASK}-C001 "), ("A12", f"{TASK}-C005"), ("A12", "S03-K01-T1-002-C001"),
+            ("B4", "合成场景"), ("B5", "K02_合成查表"), ("B5", "仅用合成查表工具"),
+        ])
+
+    @staticmethod
+    def rename_task(home, task, title):
+        home["D19"] = task["B1"] = task.title = title
+        for i in (*range(20, 32), 36, 37, 38):
+            home[f"D{i}"] = home[f"D{i}"].value.replace(TASK, title)
+        for i in range(12, 16):
+            task[f"A{i}"] = f"{title}-C{i-11:03d}"
+
+    def test_skill_order_and_required_codes(self):
+        for scene in ("S01_市场与情报分析、管线监测和证据综合", "S02_靶点发现、验证和立项研究"):
+            def revise(home, task):
+                self.rename_task(home, task, f"{scene[:3]}-K01_K02-T1-001")
+                task["B4"], task["B5"] = scene, skills
+            skills = "K01 查询，K02 整理"
+            check_workbook(self.changed(revise))
+            for skills in ("未指定", "K02 整理，K01 查询", "K01 查询", "K01 查询，K02 整理，K03 其他"):
+                with self.subTest(scene=scene, skills=skills), self.assertRaisesRegex(ValueError, "B5"):
+                    validate_template(self.changed(revise))
+
+    def test_replay_preserves_old_id_checks(self):
+        def old_ids(home, task):
+            self.rename_task(home, task, "旧题")
+            task["B4"], task["A12"] = "其他场景", "A1"
+        path = self.changed(old_ids)
+        validate_template(path, replay_pinned=True)
+        with self.assertRaises(ValueError):
+            validate_template(path)
+        # 原版也会核对可识别的场景码、任务类型与考点是否缺失。
+        for addr, value in (("B4", "S04_其他场景"), ("B6", "T2_方案设计"), ("A12", None)):
+            with self.subTest(addr=addr), self.assertRaisesRegex(ValueError, addr):
+                validate_template(self.changed(lambda h, t: t.__setitem__(addr, value)), replay_pinned=True)
 
     def test_template_integrity(self):
         # 用另一份可打开的文件替代资源，确保验证文件内容，而非只检查扩展名。
@@ -148,7 +216,8 @@ class TestTemplate1211(unittest.TestCase):
             ("B8", "Pass if 写出 X7。"), ("B9", "Fail if 未写出 X7。"),
             ("B8", "说明Pass if：写出 X7。"), ("B9", "Fail if遗漏甲产品代号。"),
             ("B4", "N/A"), ("B4", "S02_靶点发现、验证和立项研究"), ("B6", "T2_方案设计"),
-            ("F12", '["answer.md"]'), ("I12", "模板外风险"), ("I12", " "), ("A15", "L1"), ("H58", "旧来源"),
+            ("F12", '["answer.md"]'), ("I12", "模板外风险"), ("I12", " "),
+            ("A15", f"{TASK}-C002"), ("H58", "旧来源"),
         ])
 
     def test_preserve_pinned_layout_and_writing_notes(self):
@@ -185,12 +254,12 @@ class TestTemplate1211(unittest.TestCase):
             task["B8"] = "按所给样表的纳入标记和市场栏作答。"
             task["B9"] = "只纳入甲产品，代号 X7，面向企业客户。"
             rows = [
-                ("C1", str(home["A22"].value), "目标市场", "甲产品面向企业客户。",
+                (f"{TASK}-C005", str(home["A22"].value), "目标市场", "甲产品面向企业客户。",
                  "普通失分条件：没有说明甲产品的目标客户。\n"
                  "风险触发条件：断言甲产品仅面向个人消费者。\n"
                  "非触发例外：仅将个人市场列为未来可能拓展的方向。",
                  OUTPUT, "甲产品面向企业客户。", "样表市场栏", "市场定位错误"),
-                ("B1", str(home["A21"].value), "纳入范围", "只纳入甲产品。",
+                (f"{TASK}-C006", str(home["A21"].value), "纳入范围", "只纳入甲产品。",
                  "普通失分条件：没有列出纳入的产品。\n"
                  "风险触发条件：明确把已排除的乙产品列为本次纳入对象。\n"
                  "非触发例外：只在排除清单中提及乙产品。",
@@ -305,7 +374,7 @@ class TestTemplate1211(unittest.TestCase):
 
     def test_k_requires_specified_skill(self):
         def add_k(home, task):
-            values = ("K1", str(home["A30"].value), "指定查询工具", "使用指定查表工具。",
+            values = (f"{TASK}-C005", str(home["A30"].value), "指定查询工具", "使用指定查表工具。",
                       "没有使用指定查表工具。", OUTPUT)
             for col, value in enumerate(values, 1):
                 task.cell(16, col, value)
@@ -342,7 +411,7 @@ class TestTemplate1211(unittest.TestCase):
             task["B3"] = "根据样表写出甲和乙两款产品的代号。"
             task["B8"] = "限所给样表的甲、乙两行。"
             task["B9"] = "甲对应 X7，乙对应 X8。"
-            values = ("A2", str(home["A20"].value), "乙产品代号", "乙的代号为 X8。",
+            values = (f"{TASK}-C005", str(home["A20"].value), "乙产品代号", "乙的代号为 X8。",
                       code_failure("乙", "X8", "X7"), OUTPUT, "乙的代号为 X8。", "合成样表第 2 行", "核心实体错误")
             for col, value in enumerate(values, 1):
                 task.cell(16, col, value)
@@ -364,10 +433,11 @@ class TestTemplate1211(unittest.TestCase):
             populate(book)
             home, task = book[HOME], book[TASK]
             home["C30"] = 10
+            for index in (1, 4, 46, 47, 999, 1000, 1001):
+                self.assertEqual(task.cell(index + 11, 1).value, f"{TASK}-C{index:03d}")
             for row in range(16, 1013):
-                for col in range(1, 10):
+                for col in range(2, 10):
                     task.cell(row, col).value = task.cell(12, col).value
-                task.cell(row, 1).value = f"A{row - 14}"
             book.save(path)
         check_workbook(path)
 
