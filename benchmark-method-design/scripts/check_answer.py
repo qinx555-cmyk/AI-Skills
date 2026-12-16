@@ -27,6 +27,7 @@ def unique(pairs):
 from evidence_trace import assess_handoff, assess_scope, local, read, verify_answer
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loop_guard import Gate
+from task_identity import verify_upstream
 from delivery_checks import verify_answer_delivery
 
 
@@ -76,7 +77,9 @@ def _validate(data, material, root):
             check(isinstance(claim["calculation"],dict), f"{key} 缺独立复算依据")
     assess_scope(data, root or material.parent)
     assess_handoff(data)
-    verify_answer_delivery(data, body, read(local(root or material.parent, review["evidence"])))
+    verify_upstream(data)
+    verify_answer_delivery(data, body, read(local(root or material.parent, review["evidence"])),
+                           portable=True)
 
 
 if __name__ == "__main__":

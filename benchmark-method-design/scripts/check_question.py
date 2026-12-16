@@ -8,6 +8,7 @@ from evidence_trace import ensure, local, meaningful, read
 from review_checks import content_key, identity
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loop_guard import Gate, sha
+from task_identity import parse_task_id, read_identity
 
 
 CHECKS = {
@@ -29,21 +30,24 @@ def reason(text):
         "", "无", "同上", "不适用", "符合", "通过", "ok", "略", "已核"}
 
 
-def validate(original, question, root, authors, *, task=None, revision=None):
+def validate(original, question, root, authors, *, task, revision=None, identity_path=None):
+    parse_task_id(task)
+    identity_path = identity_path or root / "task_identity.json"
     reports, missing = {}, []
     for role in CHECKS:
         try:
             reports[role] = read(local(root, f"{role}/review.json"))
         except (OSError, ValueError) as exc:
             missing.append((role + '.review', f'{role} 审题原件不可用 {exc}'))
-    gate = Gate(root, 'question', task if task is not None else sha(original.read_bytes()),
-                revision or sha(question.read_bytes()), [original, question], reports,
+    gate = Gate(root, 'question', task, revision or sha(question.read_bytes()),
+                [original, question, identity_path], reports,
                 [r.get('reviewer') for r in reports.values() if isinstance(r, dict)],
                 question.read_text(encoding='utf-8-sig'))
     with gate.capture():
         if missing:
             gate.reports.extend(missing)
             raise ValueError('、'.join(reason for _, reason in missing))
+        read_identity(identity_path, task, original.read_text(encoding="utf-8-sig"))
         result = _validate(original, question, root, authors, reports)
         gate.approve()
     return result
@@ -105,11 +109,12 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--author", action="append", required=True)
     parser.add_argument("--task", required=True, help="与答案和评分端相同的固定题号")
+    parser.add_argument("--identity", type=Path, help="默认用审题目录下的 task_identity.json")
     parser.add_argument("--revision", help="题面版本，默认取题面文件摘要")
     args = parser.parse_args()
     try:
         digest = validate(args.original, args.question, args.root, args.author,
-                          task=args.task, revision=args.revision)
+                          task=args.task, revision=args.revision, identity_path=args.identity)
     except (OSError, ValueError) as exc:
         sys.exit(f"暂停制答或题面交付，核查审题记录。{exc}")
     print(f"两份审题记录与版本一致。题面 SHA-256 {digest}")
