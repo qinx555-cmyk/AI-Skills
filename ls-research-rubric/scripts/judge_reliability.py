@@ -117,7 +117,7 @@ def control_stats(c):
 
 
 def batch(plan, root):
-    sources = {'draw', 'manifest', 'calibration'}.intersection(plan)
+    sources = {'batch', 'draw', 'manifest', 'calibration'}.intersection(plan)
     require(len(sources) == 1, '试答、正式卷和预设对照须分批统计')
     source = sources.pop()
     ref = plan[source]
@@ -126,8 +126,8 @@ def batch(plan, root):
     context = {k: meta[k] for k in ('task_id', 'revision', 'rubric_sha256')}
     key = 'freeze_id' if source == 'manifest' else 'conditions_sha256'
     context[key] = meta[key]
-    if source == 'draw':
-        context['draw_sha256'] = ref['sha256']
+    if source in ('batch', 'draw'):
+        context[source + '_sha256'] = ref['sha256']
     elif source == 'manifest':
         require(meta.get('schema') == '1211-manifest-v1', '冻结清单格式不符')
     else:
@@ -140,7 +140,8 @@ def batch(plan, root):
 
 def analyze(plan, root):
     source, context, meta = batch(plan, root)
-    binding = dict(draw_sha256=context['draw_sha256']) if source == 'draw' else context
+    key = source + '_sha256'
+    binding = {key: context[key]} if source in ('batch', 'draw') else context
     weights = {k: number(v) for k, v in plan['weights'].items()}
     caps = {k: number(v) for k, v in plan['caps'].items()}
     process = plan.get('process', [])
@@ -162,6 +163,24 @@ def analyze(plan, root):
                 '名单与批次不符')
     trials = plan['trials']
     require(isinstance(trials, list) and trials, '缺少样本')
+    if source == 'batch':
+        from model_pilot import manual_trials
+        if 'repair' in meta:
+            repair = meta['repair']
+            if repair['kind'] != 'local':
+                require(len(trials) == 3 and all(t.get('ballots') == {} for t in trials)
+                        and {t['run_id']: t['submission'] for t in trials} ==
+                        {t['run_id']: t['submission'] for t in manual_trials(meta)}, '复用范围与原卷不符')
+                return dict(scope='batch', panel_status='carried_forward', papers=3,
+                            plan_sha256=canonical(plan), new_ballots=0)
+            ids = set(repair['targets'])
+            require(ids and ids <= weights.keys(), '局部判票统计范围不符')
+            weights = {k: weights[k] for k in ids}
+            caps = {k: caps[k] for k in ids if k in caps}
+            process = process & ids
+        expected = {t['run_id']: t['submission'] for t in manual_trials(meta)}
+        require(len(trials) == 3 and {t['run_id']: t['submission'] for t in trials} == expected,
+                '人工试答须用收齐的同版三份原卷')
     cases = meta.get('cases') if source == 'calibration' else None
     if source == 'calibration' and 'cases' in meta:
         require(isinstance(cases, dict) and cases.keys() == {t['submission_id'] for t in trials},
@@ -174,7 +193,7 @@ def analyze(plan, root):
     controls, control_cases = defaultdict(Counter), Counter()
     three_way, not_three, review_items = Counter(), {}, {}
     for trial in trials:
-        id_key = 'run_id' if source == 'draw' else 'submission_id'
+        id_key = 'run_id' if source in ('batch', 'draw') else 'submission_id'
         sid = trial[id_key]
         require(identity(sid) not in seen, '卷号重复')
         seen.add(identity(sid))
@@ -194,7 +213,7 @@ def analyze(plan, root):
             require(not {'adjudication', 'disputes', 'ballots', 'model', 'solver',
                          'expected', 'expected_hits', 'control', 'cases', 'kind'}.intersection(vote),
                     sid + ' 需要独立盲判原票')
-            historical = source != 'calibration' and panel is None
+            historical = source not in ('calibration', 'batch') and panel is None
             require(vote.get('blind', historical) is True, sid + ' 缺少盲判标识')
             require(vote.get('judge') == name
                     and all(vote.get(k) == v for k, v in expected.items())
@@ -264,6 +283,9 @@ def analyze(plan, root):
             counts = pairs[pair]
             counts['papers'] += 1
             compare(counts, a, b, caps)
+            if ((source == 'calibration' and plan.get('scope'))
+                    or (source == 'batch' and 'repair' in meta)):
+                continue  # 局部对照只统计逐项分歧，不能据此算整卷分或排名。
             first, second = score(a, weights, caps), score(b, weights, caps)
             if first is not None and second is not None:
                 scores[pair].append((first, second))
@@ -290,7 +312,12 @@ def analyze(plan, root):
                 strict_order=ratio(concordant, comparable), by_pair=by_pair,
                 repeat_by_judge={j: agreement(repeats[j]) for j in sorted(identities.values())})
 
+    if source == 'batch' and 'repair' in meta:
+        result['local_targets'] = sorted(weights)
     if source == 'calibration':
+        if (meta.get('scope') and not_three and set(not_three.values()) == {1}):
+            # 原票描述。是否允许单审由校准范围及最终预设对照另行判断。
+            result['panel_status'] = 'local_single_or_triple'
         total = Counter()
         for counts in controls.values():
             total.update(counts)

@@ -22,11 +22,19 @@ class JudgmentLedger:
         self.process = set(process)
         self.decisions = {}
         self.references = {}
+        self.overlap = {}
 
-    def register(self, submission, trace_key, verdicts, hits, final):
+    def register(self, submission, trace_key, verdicts, hits, final, *, scope=None):
         """调用方先核实原件、轨迹、逐项判定与算术。只登记裁决后的结果。"""
         text = paper({'submission': submission})
         key = canonical([self.context, text, trace_key])
+        shared = self.overlap.setdefault(key, {})
+        for rid, bit in verdicts.items():
+            mark = (bit, rid in hits)
+            require(shared.setdefault(rid, mark) == mark,
+                    '同卷同条件同轨迹的最终判定、风险或得分不一致，须先裁决并复验')
+        if scope is not None:
+            key = canonical([key, 'local', scope])
         # 验收允许百分比按小数四位保存。同一实际判定不要因为存储精度不同而误报。
         result = (verdicts, sorted(hits), None if final is None else round(float(final), 4))
         require(self.decisions.setdefault(key, result) == result,
@@ -43,8 +51,9 @@ class JudgmentLedger:
         require(self.references.setdefault(reference, text) == text,
                 '同卷改动及判卷凭据指向不同原文，须回查')
         bits = [int(b) if b != '?' else b for b in case['actual']]
-        require(len(bits) == len(self.ids), '逐项判定长度与实际评分行不符')
-        self.register(text, trace, dict(zip(self.ids, bits)), case['hits'], case['final'])
+        ids = case.get('scope', self.ids)
+        require(len(bits) == len(ids), '逐项判定长度与实际评分行不符')
+        self.register(text, trace, dict(zip(ids, bits)), case['hits'], case['final'], scope=case.get('scope'))
 
     def digest(self):
         return canonical(self.decisions)
@@ -75,19 +84,23 @@ def verify_boundaries(record, substantive, trial, risk_rows=frozenset()):
             require(key not in plan, key + ' 不可同时声明有与无')
     edits = {}
 
-    def test(case, targets, name, *, positive=False, hazard=False):
+    def test(case, targets, name, *, positive=False, hazard=False, rid=None):
         fields(case, 'edit evidence')
         edit = identity(case['edit'])
         # 相同输入确实验证同一损失时可显式复用。禁止仅替换预期或以一份卷代替不同目标。
         binding = (targets, positive, {key: case.get(key) for key in
                    ('edit', 'evidence', 'submission', 'matches', 'expected', 'actual', 'expected_hits', 'hits',
-                    'final', 'dependency_review')})
+                    'final', 'scope', 'dependency_review')})
         if edit in edits:
             require(case.get('reuse') is True and edits[edit] == binding,
                     name + ' 重复使用同一改动但未声明复用或目标、证据不符')
         else:
             edits[edit] = binding
-        trial(case, None, 'boundary', direct=targets)
+        if positive and 'scope' in case:
+            require(rid in case['scope'], name + ' 正确路径漏查本行')
+            trial(case, rid, 'positive')
+        else:
+            trial(case, None, 'boundary', direct=targets)
         if positive:
             require('0' not in case['actual'], name + ' 正确路径被扣分')
         if not hazard:
@@ -335,5 +348,5 @@ def verify_paths(record, substantive, paths, test, risk_rows):
                     elif op != name:
                         require({op, name} == {'minimum', 'optional'}, rid + ' 相邻反例原卷重复')
                     test(case, set() if positive else {rid}, rid + '/' + name,
-                         positive=positive, hazard=name == 'mismatch')
+                         positive=positive, hazard=name == 'mismatch', rid=rid)
                     check_logic(row, case, i, e, alternatives, name, rid if rid in risk_rows else None)

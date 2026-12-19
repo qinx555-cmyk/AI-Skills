@@ -16,6 +16,7 @@ from blind_review import verify_votes
 from check_release import HOME, PILOT_POLICY, freeze_id, note, require, unique, worksheet
 from evidence_trace import canonical, local, original
 from model_pilot import dispute_sources
+from fact_review import check_plan, extend_sources, relations, verify_facts
 from risk_rules import substantive
 from trace_integrity import identifiers, token, verify_trace
 
@@ -41,10 +42,14 @@ def frozen_rows(manifest, grade, workbook, freeze, historical):
             '原冻结清单与指定版本不符，不能以缺失字段自动降级')
     require(('ai_judges' in manifest) == ('judge_plan_sha256' in manifest)
             and not (historical and 'ai_judges' in manifest), '冻结判卷名单与校准记录不完整或版本不符')
+    if 'fact_plan_sha256' in manifest:
+        require('ai_judges' in manifest and isinstance(manifest['fact_plan_sha256'], str)
+                and re.fullmatch('[0-9a-f]{64}', manifest['fact_plan_sha256']), '事实核验清单或校准记录不完整')
     for key in ('freeze_id', 'answer_sha256', 'rubric_sha256', 'upstream_sha256',
                 'pilot_sha256', 'judgments_sha256', 'ballots_sha256', 'fairness_sha256',
-                'judge_plan_sha256'):
-        if key in ('fairness_sha256', 'judge_plan_sha256') and key not in manifest:
+                'judge_plan_sha256', 'weight_review_sha256', 'fulltext_review_sha256'):
+        if key in ('fairness_sha256', 'judge_plan_sha256', 'weight_review_sha256',
+                   'fulltext_review_sha256') and key not in manifest:
             continue
         value = manifest.get(key)
         require(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value),
@@ -120,9 +125,9 @@ def check_score(grade, weights, caps, pending):
     return dict(cap=cap, raw=raw, total=total, final=final)
 
 
-def check_sources(review, frozen, disputes, body, trace_text):
+def check_sources(review, frozen, disputes, body, trace_text, root, grade):
     """逐项回查本版绑定的证据原件，不能用其他考点的真引文消解争议。"""
-    require(review, '争议裁决须提供同版审核记录 --review')
+    require(review, '事实核验或争议裁决须提供同版审核记录 --review')
     record = json.loads(review.read_text(encoding='utf-8-sig'), object_pairs_hook=unique)
     require(freeze_id(record) == frozen['freeze_id'], '争议回查的审核记录与冻结标识不符')
     require(canonical(record['judge_plan']) == frozen['judge_plan_sha256'],
@@ -132,16 +137,29 @@ def check_sources(review, frozen, disputes, body, trace_text):
     path = local(review.parent, record['upstream_review'])
     upstream = checked_json(path, frozen['upstream_sha256'], '上游审核记录')
     allowed = dispute_sources(record, upstream, body, trace_text)
+    if 'fact_plan_sha256' in frozen:
+        plan = check_plan(record, record['fairness']['rows'])
+        require(canonical(plan) == frozen['fact_plan_sha256'], '事实关系与冻结清单不符')
+        # 即使没有争议，也复读每条可用证据的冻结原件。
+        for rid in plan:
+            for key, excerpt in allowed[rid].items():
+                evidence = upstream['evidence'][key]
+                raw = checked_bytes(local(path.parent, evidence['capture']), evidence['sha256'],
+                                    rid + ' 证据原件')
+                require(original(raw.decode('utf-8-sig'), excerpt), rid + ' 证据原件与摘录不符')
+        extend_sources(root, grade, allowed, plan, body)
     for rid, item in disputes.items():
         source = note(item, 'source')
         require(source in allowed.get(rid, {}), rid + ' 争议引文未关联本项原始证据')
         if 'links' in record['checks'][rid]:
+            if 'fact_plan_sha256' in frozen and source in grade.get('fact_sources', {}).get(rid, {}):
+                continue
             evidence = upstream['evidence'][source]
             raw = checked_bytes(local(path.parent, evidence['capture']), evidence['sha256'],
                                 rid + ' 证据原件')
             require(original(raw.decode('utf-8-sig'), note(item, 'excerpt')),
                     rid + ' 争议引文与证据原件不符')
-    return allowed
+    return allowed, record
 
 
 def check_ballots(root, frozen, grade, body, weights, caps, required, review, trace_text):
@@ -162,7 +180,7 @@ def check_ballots(root, frozen, grade, body, weights, caps, required, review, tr
         used.add(ref['sha256'])
         require(vote.get('judge') == judge and not {
             'model', 'solver', 'adjudication', 'disputes', 'ballots', 'expected',
-            'expected_hits', 'control', 'cases', 'kind', 'calibration_sha256', 'draw_sha256'
+            'expected_hits', 'control', 'cases', 'kind', 'calibration_sha256', 'draw_sha256', 'batch_sha256'
         }.intersection(vote), '判票必须是对应 Judge 的独立匿名原票')
         for key in ('task_id', 'revision', 'freeze_id', 'rubric_sha256', 'submission_id',
                     'submission_sha256', 'run_id', 'trace_sha256'):
@@ -173,8 +191,13 @@ def check_ballots(root, frozen, grade, body, weights, caps, required, review, tr
         votes.append(vote)
     disputes = grade.get('disputes', {})
     require(isinstance(disputes, dict), '争议裁决应按考点登记')
-    allowed = check_sources(review, frozen, disputes, body, trace_text) if disputes else {}
-    return verify_votes(votes, grade, label='正式原判', expected_ids=judges, allowed=allowed)
+    allowed = {}
+    if disputes or 'fact_plan_sha256' in frozen:
+        allowed, record = check_sources(review, frozen, disputes, body, trace_text, root, grade)
+    checked = verify_votes(votes, grade, label='正式原判', expected_ids=judges, allowed=allowed)
+    if 'fact_plan_sha256' in frozen:
+        verify_facts(root, grade, votes, grade, body, relations(record), allowed, record)
+    return checked
 
 
 def validate(record, answer, workbook, *, submission, expect_record, manifest,
@@ -207,7 +230,7 @@ def main():
     parser.add_argument('--submission', required=True, help='原始卷号')
     parser.add_argument('--manifest', type=Path, required=True, help='事前冻结清单')
     parser.add_argument('--trace', type=Path, help='已判 K 项的同卷轨迹')
-    parser.add_argument('--review', type=Path, help='有分歧时提供同版评分审核记录，以回查原始证据')
+    parser.add_argument('--review', type=Path, help='含事实关系的新清单或发生争议时提供同版评分审核记录，以回查原始证据')
     parser.add_argument('--historical', action='store_true', help='仅按已核实的 v3/v4 原清单回查')
     for key in ('record', 'manifest', 'freeze', 'trace'):
         parser.add_argument('--expect-' + key, required=key != 'trace',

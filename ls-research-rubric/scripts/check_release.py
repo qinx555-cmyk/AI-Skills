@@ -18,10 +18,18 @@ from evidence_trace import canonical, digest, identity, local, read, verify_rele
 from review_checks import attachment
 from evidence_trace import assess_handoff, assess_scope
 from fair_review import fairness
+import focused_review
+from calibration_scope import preflight, snapshot, verify_scope, worklist
+from granularity_review import verify_for_impact
+from fact_review import check_plan, relations
 from model_pilot import verify_pilot
+from pilot_history import record_round
+import calibration_decisions as decisions
 from grading_boundaries import JudgmentLedger, paper, risk_marks, verify_boundaries
 from risk_rules import parse_rule, split_links, substantive
 from trace_integrity import identifiers, verify_trace
+from weight_review import verify_weights
+from fulltext_review import verify_fulltext
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loop_guard import Gate
 from delivery_checks import verify_answer_delivery, verify_rubric_delivery
@@ -64,15 +72,22 @@ def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def worksheet(path, log, k_weight=None, *, historical=False, replay_pinned=False, identity=None):
+def worksheet(path, log, k_weight=None, *, historical=False, replay_pinned=False, identity=None,
+              weight_profile=None):
     with closing(load_workbook(path, read_only=True)) as book, \
             closing(load_workbook(path, read_only=True, data_only=True)) as cache:
         home = rows(book[HOME], 4)
         title = home[19][3]
         require(audit(book, cache, title, review_log=log, k_weight=k_weight,
                       historical=historical, replay_pinned=replay_pinned,
-                      identity=identity) == 0, "工作簿结构校验失败")
+                      identity=identity, weight_profile=weight_profile) == 0, "工作簿结构校验失败")
         data = rows(book[title], 9)
+    return scoring_parameters(home, data)
+
+
+def scoring_parameters(home, data):
+    """收卷与验收共用实际工作簿的考点、权重、风险及过程项。"""
+    title = home[19][3]
     weights = {r[0]: r[2] for r in home[20:32]}
     end = next(i for i in range(36, len(home)) if home[i][0] == "风险标记criteria总数")
     limits = {r[0]: r[2] for r in home[36:end]}
@@ -159,7 +174,8 @@ def reasoning_checks(record, failures, trial, risk_rows=frozenset()):
     require(not covered.intersection(excluded), "同一推理类型同时被排除和采用")
     missing = REASONING_TYPES - covered - set(excluded)
     require(not missing, f"缺推理类型核查 {sorted(missing)}")
-    require(targets == appended, f"缺完整答卷追加错误测试 {sorted(targets - appended)}")
+    if not focused_review.enabled(record):
+        require(targets == appended, f"缺完整答卷追加错误测试 {sorted(targets - appended)}")
 
 
 def legacy_freeze_id(record):
@@ -212,13 +228,38 @@ def freeze_id(record):
     prior = canonical({'schema': '1211-freeze-v5', 'previous': v4_freeze_id(record)})
     if 'judge_plan' not in record:
         return prior
-    return canonical({'schema': '1211-freeze-v6', 'previous': prior,
-                      'judges': sorted(record['judges']),
-                      'preset': record['judge_plan']['calibration']['sha256']})
+    v6 = canonical({'schema': '1211-freeze-v6', 'previous': prior,
+                    'judges': sorted(record['judges']),
+                    'preset': record['judge_plan']['calibration']['sha256']})
+    if 'split' in record:
+        return canonical(dict(schema='1211-freeze-v9', previous=v6,
+                              split=record['split'], links=record['split_links']))
+    if 'outcomes' in record:
+        return canonical(dict(schema='1211-freeze-v8', previous=v6, outcomes=record['outcomes']['sha256']))
+    if 'granularity' not in record:
+        return v6
+    design = record['granularity']
+    require(isinstance(design, dict), '缺有效粒度设计记录')
+    return canonical(dict(schema='1211-freeze-v7', previous=v6,
+                          design={k: v for k, v in design.items() if k != 'pairs'}))
 
 
 def manifest_for(record, frozen, ledger):
-    return {"schema": "1211-manifest-v1", "task_id": record["task_id"],
+    plan = relations(record)
+    return {**({"split_sha256": canonical(record['split']),
+                "split_check": canonical([record['split_links'],record['split_alerts'],
+                                          record['review']['split_check']])} if 'split' in record else {}),
+            **({"outcomes_sha256": record["outcomes"]["sha256"],
+                "outcome_check": canonical(record["review"]["outcome_check"])} if "outcomes" in record else {}),
+            **({"granularity_sha256": canonical([record["granularity"], record["review"]["granularity_check"]])}
+               if "granularity" in record else {}),
+            **({"fact_plan_sha256": canonical(plan)} if plan else {}),
+            "schema": "1211-manifest-v1", "task_id": record["task_id"],
+            **({"fulltext_review_sha256": canonical(record["review"]["fulltext_review"])}
+               if "fulltext_review" in record["review"] else {}),
+            **({"weight_review_sha256": canonical([record.get("weight_plan"),
+                                                   record["review"].get("weight_check")])}
+               if "weight_plan" in record or "weight_check" in record["review"] else {}),
             **({"ai_judges": sorted(record["judges"]), "judge_plan_sha256": canonical(record["judge_plan"])}
                if "judge_plan" in record else {}),
             "revision": record["revision"], "freeze_id": frozen,
@@ -299,8 +340,8 @@ def check_process(record, root, process, pending, expect_trace):
                 rid + " 缺少与通过结论一致的轨迹片段")
 
 
-def check_risk_cases(item, check, rule, claims, trial):
-    """验收一条风险的六份对照。触发与例外分开算，例外不覆盖普通失分。"""
+def check_risk_cases(item, check, rule, claims, trial, *, focused=False):
+    """精简版核三组，旧版核六组。触发与例外分开算，例外不覆盖普通失分。"""
     rid = item["id"]
     basis = item.get("eligibility")
     require(isinstance(basis, dict), f"{rid} 缺少风险标注依据")
@@ -316,16 +357,17 @@ def check_risk_cases(item, check, rule, claims, trial):
         require(needed <= covered if i == 0 else bool(needed & covered),
                 f"{rid} E 栏第 {i+1} 段缺少与 D 对应的核心事实依据")
 
-    # negative 已按行验过，severe 与 control 在公共流程中验过。
-    trial(item["positive"], rid, "positive")
+    # severe 与 control 在公共流程中验过。普通失分可兼用逐行反例。
     trial(item["ordinary"], rid, "reasoning")
-    trial(item["append"], rid, "severe")
     require("0" not in item["control"]["actual"], f"{rid} 撤回并完全改正的对照须通过")
-    specimens = {"negative": check["negative"],
-                 **{k: item[k] for k in ("ordinary", "severe", "append", "control", "positive")}}
+    specimens = {k: item[k] for k in ("ordinary", "severe", "control")}
+    if not focused:
+        trial(item["positive"], rid, "positive")
+        trial(item["append"], rid, "severe")
+        specimens.update(negative=check["negative"], positive=item["positive"], append=item["append"])
     require(len({note(s, "edit") for s in specimens.values()}) == len(specimens)
             and len({paper(s).strip() for s in specimens.values()}) == len(specimens),
-            f"{rid} 风险边界须有六份不同的对照")
+            f"{rid} 风险边界须有{len(specimens)}份不同的对照")
     for mode, case in specimens.items():
         ordinary, trigger, exception = risk_marks(links["E"], case.get("risk_matches"), rid)
         require(trigger == (rid in case["hits"]), f"{rid} {mode} 触发条件与风险命中不符")
@@ -334,6 +376,8 @@ def check_risk_cases(item, check, rule, claims, trial):
         elif mode in ("control", "positive"):
             require(not ordinary and exception == (mode == "control"),
                     f"{rid} {mode} 合格卷与例外对照未正确区分")
+    if focused:
+        return
     good, appended = paper(item["positive"]), paper(item["append"])
     quote = item["append"]["hit_quotes"][rid]
     require(good.strip() and appended.startswith(good) and quote in appended[len(good):],
@@ -380,7 +424,14 @@ def validate(record, answer, workbook, expect_freeze=None, root=None, *,
 
 def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_manifest,
               write_manifest, expect_trace, replay_pinned, gate):
-    upstream = verify_release(record, answer, workbook, root, allow_legacy_synthesis=replay_pinned)
+    import granularity_review as split
+    active = 'split' in record
+    require(active or replay_pinned, '新制与实改须提交 Rubric 拆项记录，历史版本只凭原冻结清单回放')
+    if active:
+        require(not {'granularity','outcomes'}.intersection(record), '不能混用新旧拆项记录')
+    upstream = verify_release(record, answer, workbook, root, allow_legacy_synthesis=replay_pinned,
+                              coverage=split.linked_coverage if active else None)
+    grading = upstream
     # 旧题只按原冻结号、原清单及独立清单摘要回放。新题的登记原件随上游摘要冻结。
     old_id = replay_pinned and "task_identity" not in upstream
     registration = upstream.get("task_identity")
@@ -399,9 +450,10 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         validate_template(workbook, replay_pinned=old_id, identity=registration)
     # 仅按独立保管的旧冻结号及原清单重放旧版。新设计不能靠删掉检查记录降级。
     historical = scoring and bool(record["hazards"]) and expect_freeze == v3_freeze_id(record)
+    weight_profile = {}
     title, question, weights, caps, process, failures = worksheet(
         workbook, log, override["weight"] if override else None, historical=historical,
-        replay_pinned=old_id, identity=registration)
+        replay_pinned=old_id, identity=registration, weight_profile=weight_profile)
     risk_rows = set() if historical else set(caps)
     ids = list(weights)
     pool = set(ids)
@@ -427,6 +479,16 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         note(review, "layout_check")
 
     check_people(record, root, upstream)
+    if active:
+        grading = split.validate_rows(record,root,upstream,workbook)
+    elif 'outcomes' in record:
+        from legacy.outcomes_v8 import align_book, load_lock
+        require('outcomes' in record and 'granularity' not in record, '新版须提供唯一的制表前成果锁')
+        path = attachment(root, record['outcomes'], '专业成果锁')
+        approved = load_lock(path, task=title, question=question, upstream=upstream, answer=answer,
+                             exclude=[*record['judges'], review['reviewer']])
+        align_book(approved, workbook, record)
+        note(review, 'outcome_check')
     require(review.get("approved") is True, "独立终审未通过")
     for key in ("artifact_check", "content_check", "risk_check", "replay"):
         note(review, key)
@@ -465,22 +527,41 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
     # 允许已签原件只读重放，绝不由缺字段自动选择旧规则，也不签发旧清单。
     prior = bool(manifest and expect_manifest and not write_manifest and
                  expect_freeze in {v3_freeze_id(record), v4_freeze_id(record)})
+    require(not (active and prior),'新版不可套用旧冻结清单')
     frozen = expect_freeze if prior else freeze_id(record)
     ledger = JudgmentLedger(record, frozen, ids=ids, process=process)
+    plan = record.get("judge_plan", {})
+    current = scopes = None
+    if decisions.enabled(record):
+        decisions.validate(record)
+    if "stages" in plan:
+        with closing(load_workbook(workbook)) as book:
+            current = snapshot(book)
+        require(list(current) == ids, "复查清单与评分行不符")
+        schedule = worklist(record, current, caps)
+        problems = preflight(record, schedule, root, current)
+        require(not problems, "局部复查未完成 " + " / ".join(problems))
+        scopes = schedule["scopes"]
 
     def trial(case, rid, mode, *, direct=None):
         label = f"{rid} {mode}" if rid else ("边界对照" if mode == "boundary" else "联合风险")
         note(case, "edit")
         note(case, "evidence")
+        local_case = "scope" in case
+        selected = ids
+        if local_case:
+            require(mode != "multi", "联合风险须在最终批次核整卷")
+            selected = verify_scope(case, direct if direct is not None else {rid}, scopes)
         bits = case["actual"]
-        require(isinstance(bits, str) and bits == case["expected"] and len(bits) == len(ids),
+        reviewed = mode != 'missing' and decisions.verified(record, case, selected)
+        require(isinstance(bits, str) and (reviewed or bits == case["expected"]) and len(bits) == len(selected),
                 f"{label} 逐项判定不符")
-        verdict = dict(zip(ids, bits))
+        verdict = dict(zip(selected, bits))
         for key, value in verdict.items():
             require(value in "01" or (mode == "missing" and key in process and value == "?"),
                     f"{label} 存在未决判定")
         hits = names(case["hits"])
-        require(hits == names(case["expected_hits"]) and hits <= set(caps),
+        require((reviewed or hits == names(case["expected_hits"])) and hits <= set(caps) and hits <= verdict.keys(),
                 f"{label} 风险触发与预期或表内配置不符")
         require(all(verdict[k] == "0" for k in hits), f"{label} 风险触发与判分矛盾")
         if not historical:
@@ -497,7 +578,7 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         failed = {key for key, bit in verdict.items() if bit == "0"}
         if mode == "boundary":
             require(direct <= failed, f"边界对照未检出直接错误 {sorted(direct-failed)}")
-            require(hits <= direct, "边界对照附带无关风险")
+            require(reviewed or hits <= direct, "边界对照附带无关风险")
         elif mode == "multi":
             require(len(hits) >= 2, "联合风险卷应同时触发至少两个考点")
         elif mode == "reverse":
@@ -509,13 +590,15 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         else:
             require(verdict[rid] == "0", f"{label} 未检出目标错误")
             if mode == "severe":
-                require(hits == {rid}, f"{label} 漏触风险或附带其他风险")
+                require(rid in hits and (reviewed or hits == {rid}), f"{label} 漏触风险或附带未经裁决的风险")
             if mode == "reasoning":
-                require(not hits, f"{label} 普通反例不能封顶，高影响错误请关联 hazard")
+                require(not hits or (reviewed and rid not in hits),
+                        f"{label} 普通反例本项不能封顶，高影响错误请关联 hazard")
         if mode in ("negative", "reverse") and (not historical or "boundaries" in record):
-            require(not hits, f"{label} 普通遗漏不得自动触发封顶，请另测严重卷")
+            require(not hits or (reviewed and rid not in hits),
+                    f"{label} 普通遗漏不得自动触发封顶，请另测严重卷")
         extra = failed - (direct if mode == "boundary" else hits if mode == "multi" else {rid})
-        if extra:
+        if extra and not reviewed:
             proofs = case.get("dependency_review")
             require(isinstance(proofs, dict) and set(proofs) == extra,
                     f"{label} 连带失分须逐项给出独立缺损和反向对照 {sorted(extra)}")
@@ -527,7 +610,12 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
                 edit = note(reverse, "edit")
                 require(edit not in seen, f"{target} 反向对照不可重复")
                 seen.add(edit)
+                if local_case and "scope" in reverse:
+                    require((direct or {rid}) <= set(reverse["scope"]), "反向对照漏查原目标")
                 trial(reverse, target, "reverse")
+        if local_case:
+            ledger.trial(case, mode, rid)
+            return
         raw = sum(weights[k] for k in ids if verdict[k] == "1")
         score = min([raw / total] + [caps[k] for k in hits])
         require(type(case["final"]) in (int, float) and abs(case["final"] - score) <= 0.00005,
@@ -538,12 +626,17 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
     edits = set()
     for rid in ids:
         test = checks[rid]["negative"]
+        require(not scopes or "scope" in test, rid + " 逐项删除应按局部范围复查")
         trial(test, rid, "negative")
         edit = note(test, "edit")
         require(edit not in edits, f"{rid} 未单独构造反例")
         edits.add(edit)
         if rid in process:
             trial(checks[rid]["missing"], rid, "missing")
+
+    if not replay_pinned:
+        verify_weights(record, weight_profile, question, upstream.get("handoff", {}).get("original", ""),
+                       weights)
 
     hazards = record["hazards"]
     require(isinstance(hazards, dict), "缺少高影响错误清单")
@@ -561,7 +654,8 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
         trial(control, rid, "control")
         if not historical:
             require(rid in failures, f"{rid} 风险标记须对应专业考点")
-            check_risk_cases(item, checks[rid], failures[rid], upstream["claims"], trial)
+            check_risk_cases(item, checks[rid], failures[rid], upstream["claims"], trial,
+                             focused=focused_review.enabled(record))
         edit = note(severe, "edit")
         require(edit != note(control, "edit") and edit not in severe_edits,
                 f"高影响错误缺少独立正反试卷 {error}")
@@ -574,26 +668,47 @@ def _validate(record, answer, workbook, expect_freeze, root, manifest, expect_ma
     if expect_freeze is not None:
         require(frozen == expect_freeze, "与事前冻结的版本、文件或任务条件不符")
     tested = None
+    if not active and "outcomes" not in record:
+        from legacy.granularity_v7 import applies, verify_granularity
+        if applies(record, upstream):
+            verify_granularity(record, root, upstream, set(failures), ids, trial)
+    if active:
+        split.resolve(split.signals(record),record['split_alerts'])
     if not prior:
         assess_scope(upstream, local(root, record["upstream_review"]).parent)
         # 旧 v5 缺交接字段时只允许按事前独立清单原样回查。下文仍逐项核实清单。
         replay = manifest and expect_manifest and expect_freeze == frozen and not write_manifest
         if 'handoff' in upstream or not replay:
             assess_handoff(upstream)
-        tested = fairness(record, upstream, set(failures), trial)
+        tested = fairness(record, grading, set(failures), trial)
+    # 仅独立原清单回放允许沿用没有事实核验字段的旧版。
+    if not replay_pinned or relations(record):
+        check_plan(record, failures)
     if 'handoff' in upstream:
         from judge_controls import verify_controls
-        verify_controls(record, root, upstream, weights, caps, process)
+        if scopes:
+            integrated = plan["integrated"]
+            targets = names(integrated["targets"])
+            require("scope" not in integrated and targets and targets <= pool,
+                    "最终综合反例须整卷判定并指定直接失分项")
+            trial(integrated, None, "boundary", direct=targets)
+        verify_controls(record, root, grading, weights, caps, process, current=current)
     else:
         require('judge_plan' not in record, '历史版不得混入新校准记录')
+    # 仅按事前固定的原清单回放时，才可能没有新版全文复核材料。
+    if not replay_pinned or 'fulltext_review' in record['review']:
+        verify_fulltext(record, root, upstream)
     # 重放留存的三份原卷，不再调用模型。未留证的版本仅可另作历史比对。
     verify_pilot(record, root, question, upstream, weights, caps, process,
                  answer=answer, workbook=workbook, ledger=ledger, tested=tested)
+    record_round(record, root, weights, caps, replay=replay_pinned)
     if not scoring and not replay_pinned:
         answer_root = local(root, record["upstream_review"]).parent
         receipt = read(local(answer_root, upstream["review"]["evidence"]))
-        answer_urls = verify_answer_delivery(upstream, md.split(question, 1)[1], receipt, portable=True)
-        verify_rubric_delivery(record, upstream, workbook, answer_urls, portable=True)
+        answer_urls = verify_answer_delivery(upstream, md.split(question, 1)[1], receipt, portable=True, root=answer_root)
+        verify_rubric_delivery(record, grading, workbook, answer_urls, portable=True, root=root)
+    if focused_review.enabled(record):
+        focused_review.final_review(record, root, caps)
     current = manifest_for(record, frozen, ledger)
     if gate:
         gate.question = question

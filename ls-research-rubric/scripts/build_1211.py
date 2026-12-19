@@ -10,6 +10,7 @@ from evidence_trace import read
 from delivery_checks import source_urls
 from module_weight import ALLOWED_WEIGHTS, default_k_weight
 from template_1211 import DELIVERABLE, check_workbook, new_workbook
+from weight_review import TIERS
 
 INFO = {"title": 2, "question": 3, "scenario": 4, "skill": 5, "type": 6,
         "scope": 8, "outline": 9}
@@ -77,7 +78,14 @@ def fit_height(task, index, columns):
     height.height = max(height.height, min(409, count * 17 + 12))
 
 
-def build(data, out, *, identity=None):
+def build(data, out, *, identity=None, split=None):
+    from granularity_review import align, load_split
+    approved = load_split(split, task=data['task_id'], question=data['question'])
+    align(approved, [(None, row['title']) for row in data['rows'] if row['module'] not in ('K', 'L')])
+    return _render(data, out, identity=identity)
+
+
+def _render(data, out, *, identity=None):
     if not isinstance(data, dict) or set(data) != set(blank()):
         raise ValueError("请用 --blank 获取完整字段，不可漏填或增加字段")
     rows, weights = data["rows"], data["weights"]
@@ -86,8 +94,10 @@ def build(data, out, *, identity=None):
     modules = "ABCDEFGHIJKL"
     if not isinstance(weights, dict) or set(weights) - set(modules.replace("K", "")):
         raise ValueError("weights 只接受 A–J、L，K 按默认规则计算。指定权重请用原流程")
+    weights = {code: TIERS.get(value) if isinstance(value, str) and code != "L" else value
+               for code, value in weights.items()}
     if any(type(w) is not int or w not in ALLOWED_WEIGHTS for w in weights.values()):
-        raise ValueError("填写有效整数权重")
+        raise ValueError("A–J 填核心、分析、支撑或有效整数权重，L 填整数权重")
     rows = list(rows)
     if not any(row.get("module") == "L" for row in rows):
         rows.extend({"module": "L", "title": title, "pass": yes, "fail": no}
@@ -141,14 +151,15 @@ def build(data, out, *, identity=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--identity", type=Path, help="按本题的登记文件核对模板元数据")
+    p.add_argument("--split", type=Path, help="Rubric 拆项记录")
     p.add_argument("--blank", action="store_true", help="输出空白 JSON 格式")
     p.add_argument("source", nargs="?", type=Path)
     p.add_argument("output", nargs="?", type=Path)
     a = p.parse_args()
-    if (a.blank and (a.source or a.output or a.identity)) or (not a.blank and not (a.source and a.output)):
+    if (a.blank and (a.source or a.output or a.identity or a.split)) or (not a.blank and not (a.source and a.output)):
         p.error("使用 --blank 或 输入.json 草稿.xlsx")
     try:
-        print(json.dumps(blank() if a.blank else build(read(a.source), a.output, identity=a.identity),
+        print(json.dumps(blank() if a.blank else build(read(a.source), a.output, identity=a.identity, split=a.split),
                          ensure_ascii=False, indent=2))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         p.error(str(exc))

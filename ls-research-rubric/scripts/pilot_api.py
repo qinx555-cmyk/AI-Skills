@@ -1,4 +1,4 @@
-"""经指定平台的官方 API 并发试答。首轮仅发送原题和统一检索工具定义。"""
+"""保留历史接口，人工试答使用 pilot_manual.py。首轮仅发送原题和统一检索工具定义。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
@@ -11,10 +11,10 @@ import secrets
 import sys
 import tempfile
 
-from evidence_trace import assess_scope, read, verify_answer
+from evidence_trace import read
 from fair_review import coverage_plan, pilot_conditions
 from model_pilot import (PILOT_SIZE, check_draw, draw, file_hash, replacements, text_hash,
-                         ticket, unique_files, verify_api_receipts)
+                         ticket, unique_files, verified_inputs, verify_api_receipts)
 from pilot_http import Gateway, GatewayError
 import pilot_research
 import pilot_mcp
@@ -22,8 +22,6 @@ import pilot_reader
 from pilot_pool import API_SOURCE, api_catalog, eligible_models
 from review_checks import attachment, require
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from loop_guard import check_upstream
-from task_identity import verify_upstream
 
 from pilot_endpoints import PRIVATE
 MCP_KEY_NAME = 'retrieval.key'
@@ -127,18 +125,7 @@ def prepare(api, root, task, revision, question, answer, rubric, conditions, max
 
 
 def verified_needs(upstream, task, question, answer, *, rubric=None, coverage=None, mcp_only=False):
-    upstream = upstream or answer.with_name('up.json')
-    require(upstream.is_file(), '请用 --upstream 指明已核验的上游记录')
-    original = read(upstream)
-    require(original['task_id'] == task and text_hash(original['question']) == text_hash(question),
-            '发题内容与上游原题不符')
-    verify_answer(original, answer, upstream.parent)
-    registration = verify_upstream(original)
-    if rubric is not None:
-        from template_1211 import validate_template
-        validate_template(rubric, identity=registration, question=original['question'])
-    assess_scope(original, upstream.parent)
-    check_upstream(upstream.parent, original)
+    original = verified_inputs(upstream, task, question, answer, rubric)
     if coverage is not None:
         pilot_conditions(original, coverage, 'mcp-only' if mcp_only else 'combined')
     return original['requirements']
@@ -199,11 +186,13 @@ def collect(api, root, info, pick, state, question):
     emit(selected=active, completed=len(done), draw_sha256=digest)
 
     def start(mid):
+        require(mid in active and mid not in done, '只允许向本轮入选且未收卷的模型发题')
+        client = api.for_trial(mid, question, binding['max_tokens']) if isinstance(api, Gateway) else api
         attempt = dict(model=mid, run_id=secrets.token_hex(12), started_at=now(), status='pending')
         attempts.append(attempt)
         by_model[mid] = attempt
         store(progress, state)
-        pending[executor.submit(pilot_research.answer, api, mid, question, binding['max_tokens'])] = attempt
+        pending[executor.submit(pilot_research.answer, client, mid, question, binding['max_tokens'])] = attempt
 
     with ThreadPoolExecutor(max_workers=PILOT_SIZE) as executor:
         for mid in active:

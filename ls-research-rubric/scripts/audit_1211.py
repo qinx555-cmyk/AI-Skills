@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from module_weight import ALLOWED_WEIGHTS, default_k_weight
 from risk_rules import parse_rule
+from weight_review import profile, signals
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from task_identity import criterion_id, parse_task_id, validate_metadata
@@ -132,7 +133,7 @@ def check_formula(i, formula, title, first, last, end, total, errors, review):
 
 
 def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, historical=False,
-          replay_pinned=False, identity=None):
+          replay_pinned=False, identity=None, weight_profile=None):
     errors, review = [], []
     home, saved = rows(book[HOME], 5), rows(cache[HOME], 5)
     title = sheet or home[19][3]
@@ -265,6 +266,13 @@ def audit(book, cache, sheet, *, review_log=None, k_weight=None, frozen=False, h
         if k_weight is not None and target != tier and not frozen:
             review.append(f"C{idx} K 指定权重 {target} 与默认档 {tier} 不同，核对指定依据")
     total = sum(points.values()) if counts.keys() <= points.keys() else None
+    if strict and not frozen and not errors and total:
+        active = profile(data[12:], {mod: home[i][2] for mod, i in modules.items()})
+        if weight_profile is None:
+            review.extend(signals(active).values())
+        else:
+            # 终审单独核 weight_check，避免再把同一事项作为通用结构提示签一次。
+            weight_profile.update(active)
     print("模块\t条数\t权重\t实际占分\t占比")
     for mod, i in modules.items():
         pct = f"{points[mod]/total:.2%}" if total and mod in points else "待核"
