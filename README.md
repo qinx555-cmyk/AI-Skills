@@ -45,7 +45,9 @@ python3 -B tests/check_boundary_cases.py
 python3 -B tests/check_skill_examples.py
 ```
 
-这些测试只使用临时构造的样例。实际评测按[试答说明](ls-research-rubric/references/model-pilot.md)核实指定平台和三份独立答卷，再按[验收流程](ls-research-rubric/references/release.md)检查原件。公开版以 `approved-model-api` 标记新试答来源，保留 `approved-model-platform` 供旧记录核查，以 `approved-non-gpt-v1` 标记抽签规则。请在仓库外另行保管配置、答卷、轨迹和冻结清单。离线测试不需要密钥。联网试答须按[环境说明](ls-research-rubric/references/pilot-environment.md)另行配置两个已核验的服务和各自的密钥。
+这些测试只使用临时构造的样例。新制题使用[人工试答](ls-research-rubric/references/model-pilot.md)，由用户在相同条件下转交三份独立答卷。定题后即可收卷，前三项质检通过后再盲判。无需试答 API、密钥或检索日志。答卷、轨迹、工作记录和冻结清单请保存在仓库外。
+
+[评分校准](ls-research-rubric/references/calibration-bundles.md)与[真实试答评分](ls-research-rubric/references/pilot-focus.md)各自最多三轮。已完成的九票按本版断点续作，核查分歧、风险、决策和抽样项。按[验收流程](ls-research-rubric/references/release.md)核结后再冻结，未决问题不会因达到轮数而自动通过。历史冻结材料沿用原清单回放。
 
 ## 独立脚本
 

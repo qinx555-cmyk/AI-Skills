@@ -54,6 +54,8 @@ class SourceIdentity(unittest.TestCase):
         fx.review_record(root, a, requirements={k: text for k, text in zip(a['requirements'], '甲乙')})
         fx.put(root / 'up.json', a)
         r['upstream_sha256'] = fx.sha(root / 'up.json')
+        if not reason:
+            fx.attach_split(root,r,a)
         fx.put(root / 'down.json', r)
         commands = [(fx.down / 'check_release.py', 'down.json', 'answer.md', 'table.xlsx')]
         if not workbook_only:
@@ -105,6 +107,8 @@ class SourceIdentity(unittest.TestCase):
                     for i, record in enumerate(a['sources'].values()):
                         record.update(source(f'#page={i+1}', document_sha256=str(i)*64,
                                              document_id='x' if reason else f'doc-{i}'))
+                    if defect == 'control':
+                        fx.attach_fulltext(root, r, a)
                 self.check_all(root, a, r, reason)
 
     def test_workbook_identity_before_impact(self):

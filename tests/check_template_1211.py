@@ -90,6 +90,14 @@ class TestTemplate1211(unittest.TestCase):
                     check_workbook(path)
 
     def cli(self, *args, script="template_1211.py"):
+        if args[0] == 'init':
+            with patch.object(sys,'argv',[sys.argv[0]]):
+                from bench_loop_checks import fixtures
+            directory = self.root / 'synthetic-lock'
+            if not directory.exists():
+                directory.mkdir()
+                fixtures(directory)
+            args = (*args, '--split', directory/'single-split.json')
         return subprocess.run([sys.executable, "-B", str(SCRIPTS / script), *args],
                               cwd=self.root, capture_output=True, text=True, timeout=30)
 

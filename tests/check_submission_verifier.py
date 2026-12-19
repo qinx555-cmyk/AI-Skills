@@ -48,6 +48,7 @@ class CheckSubmission(unittest.TestCase):
         self.record = root / 'original.json'
         self.answer.write_text('甲为蓝，乙为黄。' if risks else '甲为红，乙为蓝。', encoding='utf-8')
         self.args = dict(record=self.record, answer=self.answer, workbook=root / 'table.xlsx',
+                         review=root / 'down.json',
                          submission='007', manifest=manifest, expect_manifest=fx.sha(manifest),
                          expect_freeze=frozen['freeze_id'])
         self.grade = {k: frozen[k] for k in ('task_id', 'revision', 'freeze_id', 'rubric_sha256')}
@@ -63,6 +64,7 @@ class CheckSubmission(unittest.TestCase):
                               k_decisions=trace['decisions'], raw=3 + 3 * state,
                               final=round((3 + 3 * state) / 11, 4))
             self.args.update(trace=root / 'events.json', expect_trace=trace['sha256'])
+        self.grade['fact_checks'], self.quotes = fx.sample_facts(self.answer.read_text(), risks)
         self.make_votes()
         self.save()
 
@@ -72,7 +74,7 @@ class CheckSubmission(unittest.TestCase):
             vote = {k: self.grade[k] for k in (
                 'task_id', 'revision', 'freeze_id', 'rubric_sha256', 'submission_id',
                 'submission_sha256', 'run_id', 'trace_sha256', 'verdicts', 'hits') if k in self.grade}
-            vote.update(judge=judge, blind=True,
+            vote.update(judge=judge, blind=True, fact_quotes=self.quotes,
                         reasons={rid: f'合成判票{n}逐项核实 {rid} 得 {bit}'
                                  for rid, bit in vote['verdicts'].items()})
             if '?' in vote['verdicts'].values():
@@ -107,6 +109,16 @@ class CheckSubmission(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr + proc.stdout)
         self.assertNotIn('Traceback', proc.stderr)
         return proc.stderr if code == 1 else json.loads(proc.stdout)
+
+    def test_unanimity_does_not_waive_fact_review(self):
+        self.sample()
+        self.reject('审核记录', review=None)
+        self.grade.pop('fact_checks')
+        self.save()
+        self.reject('fact_checks')
+        self.sample()
+        self.revise_vote(fact_quotes={})
+        self.reject('fact_quotes')
 
     def test_call_pass_and_failure(self):
         for state in (0, 1):
@@ -247,7 +259,7 @@ class CheckSubmission(unittest.TestCase):
                         reason='样表明确写甲为红，答卷却断言甲为蓝且未撤回，满足触发条件')
         self.grade['disputes'] = {fx.C001: decision}
         self.save()
-        self.reject('审核记录')
+        self.reject('审核记录', review=None)
         self.args['review'] = self.record.parent / 'down.json'
         self.reject('冻结标识', review=self.root / 'calls' / 'down.json')
         self.assertEqual(self.cli(0)['final'], 0.5)
@@ -301,8 +313,10 @@ class CheckSubmission(unittest.TestCase):
         self.reject('清单摘要', manifest=path)
         self.reject('校准记录', manifest=path, expect_manifest=fx.sha(path))
         del old['judge_plan_sha256']
+        del old['fact_plan_sha256']
         previous = json.loads((path.parent / 'down.json').read_text(encoding='utf-8'))
         del previous['judge_plan']
+        del previous['checks'][fx.C001]['fact_relations']
         old['freeze_id'] = self.grade['freeze_id'] = checker.freeze_id(previous)
         self.save()
         self.args['expect_freeze'] = old['freeze_id']

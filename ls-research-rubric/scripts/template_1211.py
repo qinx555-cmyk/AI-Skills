@@ -275,6 +275,7 @@ def main():
     init = sub.add_parser("init", help="初始化新题，不覆盖已有文件")
     init.add_argument("task_id")
     init.add_argument("output", type=Path)
+    init.add_argument("--split", required=True, type=Path)
     init.add_argument("--count", type=int, default=0, help="预填连续考点编号的行数，默认不填")
     init.add_argument("--identity", type=Path, help="按本题的题号登记文件预填已知的 B4 至 B6")
     check = sub.add_parser("check", help="按内置模板检查导出结果")
@@ -286,6 +287,10 @@ def main():
         if args.action == "init":
             if args.output.suffix.lower() != ".xlsx":
                 raise ValueError("副本须使用 .xlsx 扩展名")
+            from granularity_review import load_split, titles
+            count = len(titles(load_split(args.split, task=args.task_id)))
+            if args.count and args.count < count:
+                raise ValueError('预填行数少于已锁专业成果')
             with closing(new_workbook(args.task_id, args.count, identity=args.identity)) as book:
                 out = BytesIO()
                 book.save(out)

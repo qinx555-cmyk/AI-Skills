@@ -20,7 +20,7 @@ sys.path.insert(0, str(fx.up))
 from assignment import assignment
 from check_question import CHECKS
 from prepare_record import answer_record, question_record, receipt
-from build_1211 import build, blank, format_sources
+from build_1211 import _render as build, blank, format_sources
 from prepare_checks import table, boundary, locked
 from delivery_checks import source_urls, verify_rubric_delivery
 from evidence_trace import digest
@@ -55,7 +55,8 @@ class Tools(unittest.TestCase):
         self.assertNotIn("六答一裁",guide("question"))
         self.assertNotIn("版本比较与独立设计",guide("design"))
         self.assertIn("判卷",guide("calibrate"))
-        self.assertIn("pilot_api.py run",guide("pilot"))
+        self.assertIn("pilot_manual.py", guide("pilot"))
+        self.assertNotIn("pilot_api.py run", guide("pilot"))
         self.assertIn("--write-manifest",guide("release"))
 
     def test_role_assignment(self):
@@ -85,7 +86,8 @@ class Tools(unittest.TestCase):
         (self.root/'task_identity.json').write_text(json.dumps(registration), encoding='utf-8')
         a = answer_record(fx.TASK, 'v1', original, question, 'synthesis', ['Q1', 'Q2'])
         self.assertEqual(a['task_identity'], registration)
-        self.assertEqual(a['handoff']['minimum_by_need'], {'Q1':'','Q2':''})
+        self.assertFalse({'evaluation','minimum_answer','minimum_by_need'} & a['handoff'].keys())
+        self.assertNotIn('openness',a)
         self.assertFalse(a['review']['approved'])
         self.assertEqual(receipt(self.root,'original')['sha256'], fx.sha(original))
         with self.assertRaises(ValueError):

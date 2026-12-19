@@ -6,8 +6,9 @@
 
 先核[题号登记](../../bench_shared/task-identity.md)。沿用上游的 task_identity.json，示例命令中的题号替换为已核实的完整 ID。
 
-- 默认新表用 `python3 -B scripts/build_1211.py --blank` 看空白 JSON。在内部填好后运行 `python3 -B scripts/build_1211.py 输入.json 新表.xlsx --identity task_identity.json`。工具拒绝覆盖，自动套模板、按行扩展、写固定列和公式引用、计算默认 K、核结构并提示待复核项，不签审。
-- weights 按[模块](scoring-design.md)给每个实际非 K 模块人工定档，包括 L，零条未指定展示 1。rows 每项一个 ID，module 用 A–L，写入时转正式全名。缺 L 整组时自动附三个标准表达项。id 留空时自动使用完整题号和连续后缀，从 A12 的 `题号-C001` 开始。手填须与预填值相同。按登记核对 B4 至 B6。普通行 risk 为空。有原生链接、指定 K 或复杂排版时可改用 `python3 -B scripts/template_1211.py init 题号 副本.xlsx --count 考点数 --identity task_identity.json` 后按同一白名单填写。
+- 默认新表用 `python3 -B scripts/build_1211.py --blank` 看空白 JSON。在内部填好后运行 `python3 -B scripts/build_1211.py 输入.json 新表.xlsx --split 拆项.json --identity task_identity.json`。工具拒绝覆盖，自动套模板、按行扩展、写固定列和公式引用、计算默认 K、核结构并提示待复核项，不签审。
+- `weights` 按[研究目标](scoring-design.md)逐模块定档。A–J 可直接填“核心”“分析”“支撑”，工具分别写入 5、3、2，也兼容整数权重。L 填整数，通常为 1。零条未指定展示 1。例如 `{"D":"分析","H":"核心","I":"支撑","J":"核心","L":1}`。先处理 `review_notes` 中的赋权提示，再按[赋权复核](acceptance-record.md#weight-review)留证。
+- rows 每项一个 ID，module 用 A–L，写入时转正式全名。缺 L 整组时自动附三个标准表达项。id 留空时自动使用完整题号和连续后缀，从 A12 的 `题号-C001` 开始。手填须与预填值相同。按登记核对 B4 至 B6。普通行 risk 为空。有原生链接、指定 K 或复杂排版时可改用 `python3 -B scripts/template_1211.py init 题号 副本.xlsx --split 拆项.json --count 考点数 --identity task_identity.json` 后按同一白名单填写。
 - 最终运行 `python3 -B scripts/template_1211.py check 新表.xlsx --identity task_identity.json`，另做[计分和例外权重复核](validation.md#1211-rules)与[交付复核](release.md#delivery)。B8/B9 或 D/E 相同、专业 D 中文引号空或不配对须修。提示缺引号、遗漏说法时核是否适用，不能凑词消提示。
 
 ## 题页与首页白名单
@@ -22,7 +23,7 @@ scope 写入 B8，outline 写入 B9。手工初始化时按 `--count` 预填连�
 
 ### 重点核对 task_scope 和 reference_outline
 
-B8、B9 每题各填一次，逐个 rubric_id 回查适用范围与答案依据。独立审阅先只读 B8、B9，复述任务和各问结论，再与 B3、定稿、D/E 和 G/H 逐问比对。
+B8、B9 每题各填一次，逐个 rubric_id 回查适用范围与答案依据。[全文盲读记录封存](fulltext-review.md)后，表内审阅先只读 B8、B9，复述任务和各问结论，再与 B3、定稿、D/E 和 G/H 逐问比对。
 
 - **B8** 从原题提取研究对象、地域、截止日及日期口径、阶段、纳排边界、计数和去重、检索与材料条件。只列适用项。多个小问范围不同就分别写。不要把举例改成列全、把任选改成全答或添加隐含数量。
 - **B9** 按原问顺序写出核心结论、必要实体、关键进展或量级、主要依据与限制。能读出结论强度及未知之处。只有“列举项目、分析机制、总结结果”属于答题计划，不能充当答案提纲。举例标明可替换，避免写死唯一名单。

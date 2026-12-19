@@ -52,6 +52,10 @@
 - 需求审查者在 `intent/review.json` 根级增加非空数组 `equivalence`，按小问登记 `original_quote`、`question_quote`（各自原文片段）、`minimal_path`（原问允许的最简答题路径）、`reverse_reason`（候选题仍接受该路径的具体依据）。`covers_original` 表示答完候选题能答全原问，`accepts_original` 表示原问的合格路径仍被接受。判定等价须两者均为布尔值 `true`。审题只描述路径，制答后再核实最小充分答案全文。
 - 两份独立原件和[题面校验](../scripts/check_question.py)均通过才可使用该题面。每轮使用同一 `--task 固定题号`，按[逐轮复验](../../loop-guard.md)提交退回项与复验凭据。主控核实原始分派和交卷顺序、判断真实性、具体依据及待发题面的一致性。不得代签、复制审查意见或仅更新摘要。
 
+### 定题后开放人工试答
+
+任务含评分表制作且作答条件确定时，主控在题面校验命令追加 `--pilot-directory 本题私有目录 --conditions-file 工具条件.txt`。双审和校验通过即按[人工试答](../../ls-research-rubric/references/model-pilot.md)提示用户可以提交三份原始答案，附题号、题面版本、可复制原题、A/B/C 输入模板和进度。题目纠错、题文或条件变化时须重审，说明改动并提醒按新版重新提交三份试答，从 0/3 另收。旧卷单独保留。同题同条件不重复发题。制答和收卷并行，原卷与制答、制表及质检角色隔离。仅出题、仅制答和只读核查不收卷。
+
 ## 后续按需进入
 
 <a id="answer-production"></a>

@@ -20,10 +20,10 @@ from template_1211 import new_workbook
 import pilot_api
 
 
-TASK = "S02-K04_K07-T3-042"
-QUESTION = "甲系统何处出错？能区分接口与输入吗？"
-REASON = "主要任务是诊断系统错误并比较两种原因。"
-SKILLS = "主：K04 甲\nlifescience-one-zh\n辅：K07 乙\nlifescience-two-zh"
+TASK = "S02-K10_K19-T3-007"
+QUESTION = "甲项目为何失败？可区分机制和人群吗？"
+REASON = "主要任务是诊断失败原因。"
+SKILLS = "主：K10 甲\nlifescience-one-zh\n辅：K19 乙\nlifescience-two-zh"
 
 
 class TaskIdentity(unittest.TestCase):
@@ -38,7 +38,7 @@ class TaskIdentity(unittest.TestCase):
         self.addCleanup(registry.stop)
         self.write_registry()
 
-    def write_registry(self, *, duplicate=False, code=42, skills=SKILLS, scene="S02"):
+    def write_registry(self, *, duplicate=False, code=7, skills=SKILLS, scene="S02"):
         with closing(Workbook()) as book:
             book.active.title = "S01"
             book.create_sheet("S02")
@@ -63,7 +63,7 @@ class TaskIdentity(unittest.TestCase):
         self.assertEqual(record["original"], QUESTION)
         self.assertTrue(record["source"].endswith("#S02!A2:F2"))
         self.assertEqual(record["type_reason"], REASON)
-        self.assertEqual(record["skills"], ["K04", "K07"])
+        self.assertEqual(record["skills"], ["K10", "K19"])
         with closing(new_workbook(TASK, 11, identity=path)) as book:
             home, task = book.worksheets
             self.assertEqual([home["D19"].value, task.title, task["B1"].value], [TASK]*3)
@@ -73,9 +73,9 @@ class TaskIdentity(unittest.TestCase):
                              [f"{TASK}-C{i:03d}" for i in range(1,12)])
 
     def test_strict_ranges_and_order(self):
-        for value in ("S01-K01-T1-001", "S08-K26-T5-100", "S02-K07_K04-T3-042"):
+        for value in ("S01-K01-T1-001", "S08-K26-T5-100", "S02-K19_K10-T3-007"):
             self.assertEqual(ti.build_task_id(**ti.parse_task_id(value)), value)
-        for value in ("SAMPLE-000000-N1", TASK+"-C001", "S00-K01-T1-001", "S09-K01-T1-001",
+        for value in ("LAG3-261216-N1", TASK+"-C001", "S00-K01-T1-001", "S09-K01-T1-001",
                       "S01-K00-T1-001", "S01-K27-T1-001", "S01-K01_K01-T1-001",
                       "S01-K01-T0-001", "S01-K01-T6-001", "S01-K01-T1-000",
                       "S01-K01-T1-101", "S01-K01-T1-００１", "S01-K01-T1-001\n"):
@@ -83,7 +83,7 @@ class TaskIdentity(unittest.TestCase):
                 ti.parse_task_id(value)
 
     def test_no_guessing(self):
-        for text in (QUESTION[:-1], "改写后的问题", QUESTION.replace("接口", "接 口")):
+        for text in (QUESTION[:-1], "改写后的问题", QUESTION.replace("人群", "人 群")):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "匹配 0 行"):
                 ti.resolve(text, "T1", REASON)
         with self.assertRaisesRegex(ValueError, "依据"):
@@ -92,7 +92,7 @@ class TaskIdentity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "匹配 2 行"):
             ti.resolve(QUESTION, "T3", REASON)
         for change in [dict(code=0), dict(code=True), dict(code=101), dict(scene="S01"),
-                       dict(skills=""), dict(skills=SKILLS.replace("K07","K04"))]:
+                       dict(skills=""), dict(skills=SKILLS.replace("K19","K10"))]:
             self.write_registry(**change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ti.resolve(QUESTION, "T3", REASON)
@@ -101,8 +101,8 @@ class TaskIdentity(unittest.TestCase):
         registration = ti.resolve(QUESTION, "T3", REASON)
         data = dict(task_id=TASK, task_identity=registration, handoff=dict(original=QUESTION))
         ti.verify_upstream(data)
-        for key, value in (("serial", "008"), ("source", "其他行"), ("skill_text", "K04 K07"),
-                           ("original", "新原问"), ("skills", ["K07", "K04"])):
+        for key, value in (("serial", "008"), ("source", "其他行"), ("skill_text", "K10 K19"),
+                           ("original", "新原问"), ("skills", ["K19", "K10"])):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 ti.verify_upstream(dict(data, task_identity=dict(registration, **{key:value})))
         with self.assertRaisesRegex(ValueError, "不能改用其他场景"):

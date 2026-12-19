@@ -1,12 +1,13 @@
 """指定平台的官方 HTTPS 接口。每次调用独立连接，不跟随重定向或自行重发。"""
 from contextlib import suppress
+from copy import copy
 from http.client import HTTPException, HTTPSConnection
 import json
 import socket
 from threading import TIMEOUT_MAX, Timer
 from time import monotonic
 
-from pilot_pool import verified_model
+from pilot_pool import eligible_models, verified_model
 from pilot_literature import TOOLS
 
 
@@ -103,8 +104,43 @@ class Gateway:
             raise GatewayError('请求超时须为正数')
         self._key, self.timeout, self.catalog = key, timeout, None
         self.research = None
+        self._trial = None
+
+    def for_trial(self, model, question, max_tokens):
+        """调度器为本次入选或补位的模型单独绑定原题，不共享并发卷的状态。"""
+        if self._trial is not None or not self.catalog or model not in eligible_models(self.catalog):
+            raise GatewayError('仅可为本次目录中的合格试答模型绑定原题')
+        trial = copy(self)
+        trial._trial = (model, question, max_tokens)
+        return trial
+
+    def _check_request(self, method, path, body):
+        # 在建立连接前检查，历史判卷脚本即使直接调用 _request 也不能发出请求。
+        if (method, path, body) == ('GET', '/v1/models', None):
+            return
+        if (method != 'POST' or path != '/v1/chat/completions' or self._trial is None
+                or not isinstance(body, dict)):
+            raise GatewayError('指定平台模型接口仅供查询目录和已绑定的试答，判卷请使用本机 Codex')
+        model, question, limit = self._trial
+        messages = body.get('messages')
+        tools = self.research.tools if self.research is not None else TOOLS
+        if (body.keys() - {'model', 'messages', 'max_tokens', 'stream', 'tools'}
+                or body.get('model') != model or body.get('max_tokens') != limit
+                or body.get('stream') is not False or not isinstance(messages, list)
+                or not messages or messages[0] != dict(role='user', content=question)
+                or ('tools' in body and body['tools'] != tools)
+                or (len(messages) == 1 and 'tools' not in body)):
+            raise GatewayError('试答请求与绑定的模型、原题或工具条件不符')
+        for msg in messages[1:]:
+            if not isinstance(msg, dict) or not (
+                (msg.keys() == {'role', 'content', 'tool_calls'} and msg['role'] == 'assistant'
+                 and msg['tool_calls']) or
+                (msg.keys() == {'role', 'content', 'tool_call_id'} and msg['role'] == 'tool')
+            ):
+                raise GatewayError('试答后续消息仅允许本卷的工具请求和结果')
 
     def _request(self, method, path, body=None):
+        self._check_request(method, path, body)
         headers = {'Authorization': 'Bearer ' + self._key, 'Accept': 'application/json'}
         if body is not None:
             headers['Content-Type'] = 'application/json'

@@ -31,6 +31,9 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(target.stop)
         self.conn = self.host.return_value
         self.gateway = Gateway(KEY)
+        names = ['sample', 'gemini-99', 'claude-99', 'gpt-99']
+        rows = [dict(id=name, label='chat', owned_by='test') for name in names]
+        self.gateway.catalog = api_catalog(dict(data=rows), include=names)
 
     def feed(self, payload, status=200, extra=0):
         body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -42,7 +45,38 @@ class TransportTests(unittest.TestCase):
         self.conn.getresponse.return_value = response
 
     def chat(self):
-        return self.gateway.chat('sample', '仅此题面。', 4096)
+        trial = self.gateway.for_trial('sample', '仅此题面。', 4096)
+        return trial.chat('sample', '仅此题面。', 4096)
+
+    def test_block_external_judging_before_connecting(self):
+        judge = dict(model='gpt-99', messages=[dict(role='system', content='判卷'),
+                                             dict(role='user', content='匿名卷与判据')])
+        with self.assertRaises(GatewayError):
+            self.gateway._request('POST', '/v1/chat/completions', judge)
+        with self.assertRaises(GatewayError):
+            self.gateway.chat('sample', '判卷', 512)
+        with self.assertRaises(GatewayError):
+            self.gateway.for_trial('gpt-99', '判卷', 512)
+        trial = self.gateway.for_trial('sample', '原题', 512)
+        with self.assertRaises(GatewayError):
+            trial._request('POST', '/v1/chat/completions', judge)
+        for model, question, history in [('sample', '判卷', ()), ('gemini-99', '原题', ()),
+                                         ('sample', '原题', [dict(role='user', content='请评分')]),
+                                         ('sample', '原题', [dict(role='system', content='复核')])]:
+            with self.subTest(model=model, question=question, history=history), self.assertRaises(GatewayError):
+                trial.chat(model, question, 512, history=history)
+        self.host.assert_not_called()
+
+    def test_bound_trial_can_return_tool_results(self):
+        trial = self.gateway.for_trial('sample', '原题', 512)
+        call = dict(id='tool1', type='function', function=dict(name='search_papers', arguments='{}'))
+        history = [dict(role='assistant', content='', tool_calls=[call]),
+                   dict(role='tool', tool_call_id='tool1', content='{}')]
+        self.feed(completion())
+        trial.chat('sample', '原题', 512, history=history, tools_active=False)
+        body = json.loads(self.conn.request.call_args.kwargs['body'])
+        self.assertEqual(body['messages'], [dict(role='user', content='原题'), *history])
+        self.assertNotIn('tools', body)
 
     def test_models(self):
         data = dict(data=[dict(id='sample', owned_by='provider')])
@@ -77,18 +111,20 @@ class TransportTests(unittest.TestCase):
         rows = [dict(id=m, label='chat', owned_by='anthropic')
                 for m in (model, alias, 'claude-99.2-sonnet', 'claude-99.3-sonnet')]
         self.gateway.catalog = api_catalog(dict(data=rows))
+        trial = self.gateway.for_trial(model, '短题', 256)
         self.feed(dict(completion(), model=alias))
-        response = self.gateway.chat(model, '短题', 256)
+        response = trial.chat(model, '短题', 256)
         self.assertEqual((response['model'], response['returned_model']), (model, alias))
         for returned in ('claude-sonnet-99-2', 'claude-opus-99-1', 'gpt-99'):
             self.feed(dict(completion(), model=returned))
             with self.assertRaises(GatewayError):
-                self.gateway.chat(model, '短题', 256)
+                trial.chat(model, '短题', 256)
         rows[1]['owned_by'] = 'unconfirmed'
         self.gateway.catalog = api_catalog(dict(data=rows))
+        trial = self.gateway.for_trial(model, '短题', 256)
         self.feed(dict(completion(), model=alias))
         with self.assertRaises(GatewayError):
-            self.gateway.chat(model, '短题', 256)
+            trial.chat(model, '短题', 256)
 
     def test_response_integrity(self):
         for payload in (dict(completion(), model='changed'), dict(completion(), id=None),

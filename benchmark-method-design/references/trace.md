@@ -5,7 +5,7 @@
 <a id="必要条件与其他可接受答案"></a>
 <a id="task-handoff"></a>
 
-- [必答边界](../../bench_shared/trace.md#必要条件与其他可接受答案)与[交接](../../bench_shared/trace.md#task-handoff)
+- [答案边界](../../bench_shared/trace.md#必要条件与其他可接受答案)与[交接](../../bench_shared/trace.md#task-handoff)
 
 <a id="核对六答一裁"></a>
 <a id="numeric-check"></a>

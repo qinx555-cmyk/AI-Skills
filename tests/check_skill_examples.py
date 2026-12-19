@@ -16,6 +16,7 @@ from evidence_trace import fields
 from review_checks import calculate
 sys.path.insert(0, str(fx.up))
 from check_question import validate as review
+from check_question_review import TestQuestionReview
 
 
 def reject(fn, message):
@@ -30,7 +31,6 @@ def reject(fn, message):
 
 def question():
     # 原问的合法最简作答不能被改写排除。沿用合成题的双人审查格式。
-    from check_question_review import TestQuestionReview
     sample = TestQuestionReview()
     try:
         sample.setUp()

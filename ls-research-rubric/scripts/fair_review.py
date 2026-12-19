@@ -53,6 +53,8 @@ def fairness(record, upstream, professional, trial):
     rows, cases = audit.get('rows'), audit.get('cases')
     exact(rows, professional, '专业考点误伤测试')
     require(isinstance(cases, dict), '缺公平性对照卷')
+    from calibration_bundles import active, direct_targets
+    targets = direct_targets(record) if active(record) else {}
     used, exercised, kinds = set(), {}, {}
     positives = set()
     def normalized(value):
@@ -95,11 +97,19 @@ def fairness(record, upstream, professional, trial):
             pair = (normalized(a), normalized(b))
             require(all(pair) and pair[0] != pair[1], rid + ' 对照卷未实质变化')
             require(kinds.setdefault(pair, kind) == kind, rid + ' 禁止将同一变化冒充不同测试类型')
-            if ref not in used:
-                for case in (base, variant):
+            for case in (base, variant):
+                if 'scope' in case:
+                    require(rid in case['scope'], rid + ' 共用正确变体须核本项及关联项')
+                elif ref in used:
+                    continue
+                if ref in targets and 'scope' in case:
+                    if ref not in used:
+                        trial(case, rid, 'positive', direct=targets[ref])
+                else:
                     trial(case, rid, 'positive')
+                if 'scope' not in case:
                     positives.add(paper(case))
-                used.add(ref)
+            used.add(ref)
             require(row_case['kind'] == kind, rid + ' 变体类型不符')
             notes(row_case, 'reason', rid)
             if kind == 'context':
@@ -112,9 +122,11 @@ def fairness(record, upstream, professional, trial):
                 notes(row_case, 'locator', rid)
         # 源记录中的逐项删除卷另由 check_release 实测。此处再测实质错答。
         wrong = row['wrong']
-        require(paper(wrong).strip() and normalized(paper(wrong)) != normalized(paper(record['checks'][rid]['negative'])),
+        from focused_review import enabled
+        require(paper(wrong).strip() and (enabled(record) or
+                normalized(paper(wrong)) != normalized(paper(record['checks'][rid]['negative']))),
                 rid + ' 错答和删除对照须可区分')
-        trial(wrong, rid, 'severe' if wrong.get('hits') else 'negative')
+        trial(wrong, rid, 'severe' if rid in wrong.get('hits', []) else 'negative')
         exercised[rid] = set(selected)
     require(used == cases.keys(), '存在未核验的正确变体')
     if 'handoff' in upstream:
@@ -124,6 +136,7 @@ def fairness(record, upstream, professional, trial):
         if 'minimum' in audit:
             case = audit['minimum']
             require(isinstance(case, dict) and paper(case) == minimum, '最小充分答案与实测卷不一致')
+            require('scope' not in case, '最小充分答案须整卷校准')
             trial(case, '最小充分答案', 'positive')
         else:
             require(minimum in positives, '缺最小充分答案的完整盲判')
@@ -182,10 +195,14 @@ def signals(papers, rid):
     return out
 
 
-def check_trial(trial, grade, response, call):
+def check_trial(trial, grade, response, call, *, focus=None):
     losses = {rid for rid, bit in grade['verdicts'].items() if bit == 0}
-    exact(trial.get('losses'), losses, '逐项失分归因')
-    events = environment(call)
+    if focus is None:
+        exact(trial.get('losses'), losses, '逐项失分归因')
+    else:
+        require(isinstance(trial.get('losses'),dict)
+                and losses & focus <= trial['losses'].keys() <= losses, '重点失分或风险缺归因')
+    events = environment(call) if call is not None else set()
     if events:
         notes(trial, 'environment_check', '检索或收卷异常 ' + ','.join(sorted(events)))
     if len(losses) > 1:
@@ -212,7 +229,14 @@ def crosscheck(record, papers, tested):
     pilot = record['pilot']
     require(pilot.get('issues') == [], '跨卷问题须核结并显式登记')
     checks = pilot.get('crosscheck')
-    exact(checks, record['checks'], '三卷逐项比较')
+    from pilot_focus import enabled, cross_ids
+    compact=enabled(record)
+    if compact:
+        required=cross_ids(record,papers)
+        require(isinstance(checks,dict) and required <= checks.keys() <= record['checks'].keys(),
+                '跨卷异常缺复核 ' + str(sorted(required-set(checks or {}))))
+    else:
+        exact(checks, record['checks'], '三卷逐项比较')
     notes(record['review'], 'pilot_check', '独立终审')
     for rid, row in checks.items():
         auto = signals(papers, rid)
@@ -220,6 +244,17 @@ def crosscheck(record, papers, tested):
         require(isinstance(manual, list) and len(set(manual)) == len(manual) and set(manual) <= MANUAL, rid + ' 缺语义异常核查')
         require(isinstance(row.get('signals'), list) and sorted(row['signals']) == sorted(auto), rid + ' 重算异常应为 ' + str(sorted(auto)))
         notes(row, 'finding', rid)
+        if compact:
+            require(row.get('outcome') in ('confirmed','regraded'), rid+' 异常结论未核结')
+            if row['outcome']=='regraded':
+                require('dispute' in auto, rid+' 改判须保留原判')
+                notes(row, 'replay', rid)
+            if 'cap' in auto:
+                notes(row,'risk_check',rid)
+            if 'all_fail' in auto:
+                notes(row,'shared_cause',rid+' 同一考点三卷失分须集中排除判据或题面问题')
+            notes(row,'decision',rid)
+            continue
         if 'outcome' in row:
             require(row['outcome'] in ('confirmed', 'regraded'), rid + ' 仍有未决争议')
         if 'all_pass' in auto:

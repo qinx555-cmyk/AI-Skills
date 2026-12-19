@@ -2,13 +2,13 @@
 
 ## 校准
 
-从题面独立列最低答案，再核 handoff、claims、openness。fairness.handoff_check 记录原问、目标、难点、工具、隐含要求与捷径。实测上游 minimum_answer 原文全过且无风险，全文与 base 或 variant 一致可复用，否则填 fairness.minimum。每专业项实测删除、正确变体、单处实质错答，先记预期再按[三票校准](judge-reliability.md)实判，连扣另做反向对照。条件写在可见 D/E，背景不计。
+从题面独立列最低答案，再核原题、依据与拆项记录中的 routes。fairness.handoff_check 记录原问、目标、难点、工具、隐含要求与捷径。实测拆项记录 minimum 原文全过且无风险，全文与已整卷判定的 base 或 variant 一致可复用，否则填 fairness.minimum。每专业项实测正确变体与有实质错误的反例。按[组合卷](calibration-bundles.md)分段共用底稿，替代路径也逐条核实，先记预期再按[分级校准](judge-reliability.md)实判，多项失分按[最终裁决](calibration-bundles.md#decision)核实独立损失。条件写在可见 D/E，背景不计。
 
-用 `python3 -B scripts/prepare_checks.py --variant context` 取[整卷](acceptance-record.md)草稿，按以下类型替换 context。fairness 内
+用 `python3 -B scripts/prepare_checks.py --variant context` 取[对照记录](acceptance-record.md#local-checks)草稿并按范围填 `scope`，按以下类型替换 context。fairness 内
 
-- rows 覆盖全部专业 ID，basis 写最低条件。tests 每适用类型映射 cases 编号或数组，至少一类。其他每类用 skip 具体解释。wrong 为实质错误卷，区别于 checks.negative 删除卷。
-- cases 每组 kind、reason、base、variant，只改一个因素，前后整卷均全过无风险。可跨行复用同一变化，不得当成不同类型。条件主张按 ID 在 rows 的 conditions 写 pass_quote、fail_quote 引自关联 D/E 的触发前提，并测 inactive。
-- alternatives 按原小问及顺序，逐条登记上游 answer 原文、专业 id、kind、合格卷 quote 和证据适用 reason，同类多组用 ref 指明。各路径整卷核全部影响，review.fairness_check 记误伤边界与独立复核。
+- rows 覆盖全部专业 ID，basis 写最低条件。tests 每适用类型映射 cases 编号或数组，至少一类。其他每类用 skip 具体解释。wrong 为实质错误卷，同一普通反例满足两项条件时可兼作 checks.negative。
+- cases 每组 kind、reason、base、variant，只改一个因素，前后本次复查范围内均全过无风险。可跨行复用同一变化，不得当成不同类型。条件主张按 ID 在 rows 的 conditions 写 pass_quote、fail_quote 引自关联 D/E 的触发前提，并测 inactive。
+- alternatives 按原小问及顺序，逐条登记已核替代路线的 answer 原文、专业 id、kind、合格卷 quote 和证据适用 reason，同类多组用 ref 指明。各路径核相关影响，最后统一整卷核查，review.fairness_check 记误伤边界与独立复核。
 
 | 类型 | 单一变化和复核重点 |
 |---|---|
@@ -22,7 +22,11 @@
 
 ## 九票锁定后逐项检查
 
-运行 `python3 -B scripts/inspect_pilot.py 验收记录.json`。另可用 `python3 -B scripts/prepare_checks.py --locked 验收记录.json` 按票据生成待查清单，by_paper 仅作定位。每卷 losses 恰含全部零分 ID，逐填 cause、evidence、reason，无则空对象。K 待核不算零分。
+新制和在制的第④步按[重点复核](pilot-focus.md)确定范围、字段、跨卷及共同误判处理。原有 A/B/G 的失分归因含义、K 待核、矛盾和遗漏判断仍适用。以下对每项都写报告、每个共同误判均加盲测的规定仅用于原全量流程。
+
+先按[事实核查](fact-review.md)对照逐项原句、原件和判定。区分三份答卷同分与一份答卷三票同错。后者即使归为判卷错误，也须对判据和执行分别留证并换对象做正反盲测，不能只复判原卷。补测须在依原规则完成锁票后另批执行。
+
+先运行 `python3 -B scripts/inspect_pilot.py 验收记录.json --lock`，按[锁票与对照](model-pilot.md#每次返修强制重判和对照)核验本版。已锁票后可省略 `--lock` 只读查看。另可用 `python3 -B scripts/prepare_checks.py --locked 验收记录.json` 按票据生成待查清单，by_paper 仅作定位。每卷 losses 恰含全部零分 ID，逐填 cause、evidence、reason，无则空对象。K 待核不算零分。人工收卷缺检索日志时环境状态为未知，不推定未检索、工具故障或能力不足，不据此扣分。
 
 | 代码 | 查证和处置 |
 |---|---|
@@ -56,4 +60,6 @@ pilot.crosscheck 按全部 ID 含 K/L 写脚本 signals、独立发现 flags（�
 
 ## 复验后再放行
 
-`outcome` 仅在核实后写 `confirmed` 或 `regraded`。改判须保留异于最终判定的原票，另在 `replay` 记录原判、改判、受影响卷及分数变化。仅判卷错误复判原卷。题面、定稿、规则或工具实质变化按[退回流程](release.md#recheck)另建版本，先回放旧卷和新增反例，再按新版重新抽三卷试答。未决问题保存在本卷、`pilot.issues` 和总记录，全部核结后分别写空数组。终审在 `review.pilot_check` 写明试图推翻的判定、原始证据、复验结果和剩余边界。
+`outcome` 仅在核实后写 `confirmed` 或 `regraded`。同轮改判须保留异于最终判定的原票，另在 `replay` 记录原判、改判、受影响卷及分数变化。仅判卷错误按原规则复判同类表述。共同误判另核异例复验记录。未决问题保存在本卷、`pilot.issues` 和总记录，全部核结后分别写空数组。
+
+每次返修另建版本，按[分级返修](../../bench_shared/focused.md)对照判定与全卷分数，验证原缺陷与新增反例。题目纠错、题文或作答条件改变时，重审后立即提醒用户按新版重新提交三份试答，从 0/3 另收。终审在 `review.pilot_check` 写明试图推翻的判定、原始证据、复验结果和剩余边界。

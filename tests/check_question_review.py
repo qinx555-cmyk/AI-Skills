@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -62,6 +63,46 @@ class TestQuestionReview(unittest.TestCase):
 
     def test_matching_reviews(self):
         self.assertEqual(self.check(), digest(self.question))
+
+    def run_cli(self, *options):
+        return subprocess.run(
+            [sys.executable, "-B", SCRIPTS / "check_question.py", self.original, self.question,
+             self.root, "--author", "test-a", "--task", self.task, *options],
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+    def test_pilot_prompt_only_after_dual_review(self):
+        conditions = self.root / "作答条件.txt"
+        conditions.write_text("仅使用题内资料，不允许外部检索。", encoding="utf-8")
+        private = self.root / "收卷"
+        options = ("--pilot-directory", private, "--conditions-file", conditions)
+        normal = self.run_cli()
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertIn(digest(self.question), normal.stdout)
+        self.assertNotIn("试答", normal.stdout)
+        for incomplete in (options[:2], options[2:]):
+            proc = self.run_cli(*incomplete)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("必须同时提供", proc.stderr)
+        self.assertFalse(private.exists())
+        proc = self.run_cli(*options)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for part in ("题目已确定", self.task, self.question.read_text(encoding="utf-8"),
+                     "0/3", "【模型 A】", "【模型 B】", "【模型 C】"):
+            self.assertIn(part, proc.stdout)
+        self.assertNotIn('"prompt"', proc.stdout)
+        self.assertNotIn(self.original.read_text(encoding="utf-8"), proc.stdout)
+
+    def test_failed_review_never_opens_pilot(self):
+        self.records["science"]["approved"] = False
+        self.save("science")
+        private = self.root / "收卷"
+        conditions = self.root / "作答条件.txt"
+        conditions.write_text("只用题内资料。", encoding="utf-8")
+        proc = self.run_cli("--pilot-directory", private, "--conditions-file", conditions)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("science", proc.stderr)
+        self.assertFalse(private.exists())
+        self.assertNotIn("0/3", proc.stdout)
 
     def test_bidirectional_equivalence(self):
         record = self.records["intent"]

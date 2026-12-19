@@ -1,12 +1,12 @@
 # 1211 边界记录
 
-按[对象矩阵](scoring-design.md#object-map)、[最低答案](validation.md#minimum)和[联动](release.md#boundary-tests)核对。仅在内部 JSON 记录，其他量表按原口径实测。
+按[对象矩阵](granularity-review.md#object-map)、[最低答案](validation.md#minimum)和[联动](release.md#boundary-tests)核对。仅在内部 JSON 记录，其他量表按原口径实测。
 
 运行 `python3 -B scripts/prepare_checks.py --boundary group` 取空白对象组，choice、unknown 分别取任选和有据未知分支。填入 boundaries.groups、paths，两数组无适用项须分别填 no_groups、no_paths 实质理由。独立终审另列对象、字段、路径，对照差异和裁决写 review.boundary_check。
 
 ## 对象组
 
-每组列同类必答 objects、fields，cells 按对象→字段→完整专业 ID 数组，非必答格用 skip 说明。可证的未知仍须评。基卷刚好够数，不留替补。按可独立给分的成果细分。任选对象不必逐个覆盖时用 paths。五种 tests 按[整卷记录](acceptance-record.md)留证。
+每组列同类必答 objects、fields，cells 按对象→字段→完整专业 ID 数组，非必答格用 skip 说明。可证的未知仍须评。基卷刚好够数，不留替补。按可独立给分的成果细分。任选对象不必逐个覆盖时用 paths。五种 tests 按[局部或整卷记录](acceptance-record.md#local-checks)留证。
 
 | tests 的键 | 在原试卷记录上增加的内容 | 由此核对什么 |
 |---|---|---|
@@ -29,11 +29,11 @@
 | mismatch | 只换一个相近错值或错配对象，应失败 | 编造实测值或挪用另一对象的结果，应失败 |
 | optional 或 plan | 用 optional。删补充信息仍应通过 | 用 plan。只列计划未回答结果是否可得，应失败 |
 
-仅 optional、plan 确实无此信息时允许只写 skip 理由。optional 从更完整版本删补充，禁止删最低卷里的必要条件。漏答、空卷及计划不自动封顶。真触发另测严重卷，额外失分用 dependency_review 反向复验。
+仅 optional、plan 确实无此信息时允许只写 skip 理由。optional 从更完整版本删补充，禁止删最低卷里的必要条件。漏答、空卷及计划不自动封顶。真触发另测严重卷，多项失分按[最终裁决](calibration-bundles.md#decision)记录，只有存疑部分需要补证。
 
 - pass_quote、fail_quote 唯一定位已核 D/E 片段。漏答条件可共用，但须覆盖相应主张。minimum 逐字等于 tests.minimum.submission。最低卷与可选正例须靠该路径独立通过，保留唯一标记 anchor（默认 pass_quote）与含标记的局部短句 focus（默认标记）。真实答卷仍可等义。
 - missing、mismatch、plan 的 change.before 在最低卷唯一且涉及目标短句，原位替换为 after 逐字得到本卷。仅 missing 用空串。任选同组仅可复用完全相同的缺答卷，逐分支留改动。复用须同 edit、目标、正负性质、证据、预期、实判和连带解释，后续记 reuse=true，禁止复制正例抵覆盖。
-- 同题版、条件、文本和轨迹的最终逐项判定、命中及分数须跨组一致。仅统一 BOM 和换行。保留初判和裁决。人工 K 对照用注明的模拟过程，专测过程时才改变，不能冒充真实轨迹。
+- 同题版、条件、文本和轨迹的重叠项的判定和命中须跨组一致，整卷分数也须一致。仅统一 BOM 和换行。保留初判和裁决。人工 K 对照用注明的模拟过程，专测过程时才改变，不能冒充真实轨迹。
 
 ## 逐片段重算
 

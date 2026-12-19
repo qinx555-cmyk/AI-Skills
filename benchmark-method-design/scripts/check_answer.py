@@ -28,7 +28,7 @@ from evidence_trace import assess_handoff, assess_scope, local, read, verify_ans
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from loop_guard import Gate
 from task_identity import verify_upstream
-from delivery_checks import verify_answer_delivery
+from delivery_checks import verify_answer_delivery, source_basis
 
 
 def validate(data, material, root=None):
@@ -79,15 +79,23 @@ def _validate(data, material, root):
     assess_handoff(data)
     verify_upstream(data)
     verify_answer_delivery(data, body, read(local(root or material.parent, review["evidence"])),
-                           portable=True)
+                           portable=True, root=root or material.parent)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("record", type=Path)
-    parser.add_argument("material", type=Path)
+    parser.add_argument("material", type=Path, nargs="?")
+    parser.add_argument("--source-basis", action="store_true", help="只列来源核查指纹，不执行放行")
     args = parser.parse_args()
     try:
+        if args.source_basis:
+            data = read(args.record)
+            print(json.dumps({sid: source_basis(data, sid) for sid in data['sources']},
+                             indent=2, ensure_ascii=False))
+            sys.exit(0)
+        if not args.material:
+            parser.error('验收须提供定稿文件')
         validate(json.loads(args.record.read_text(encoding="utf-8-sig"), object_pairs_hook=unique),
                  args.material, args.record.parent)
     except (OSError, LookupError, TypeError, AttributeError, ValueError) as exc:
