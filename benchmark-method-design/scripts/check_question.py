@@ -1,6 +1,8 @@
 """制答前核对两份独立审题记录与实际原问、题面，不裁定科学结论。"""
 import argparse
 import hashlib
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -102,6 +104,20 @@ def _validate(original, question, root, authors, reports):
     return question_hash
 
 
+def pilot_prompt(args, digest):
+    """含评分的任务通过双审后，仅把本题的输入提示交给用户。"""
+    tool = Path(__file__).resolve().parents[2] / "ls-research-rubric/scripts/pilot_manual.py"
+    ensure(sha(args.question.read_bytes()) == digest, "审题后题面变动，须重新审题")
+    result = subprocess.run(
+        [sys.executable, "-B", tool, args.question, args.pilot_directory,
+         "--task", args.task, "--conditions-file", args.conditions_file],
+        capture_output=True, text=True, encoding="utf-8")
+    ensure(result.returncode == 0, result.stderr.strip() or "请核对本题私有目录及作答条件")
+    status = json.loads(result.stdout)
+    ensure(isinstance(status, dict) and meaningful(status.get("prompt")), "缺少本题收卷提示")
+    return status["prompt"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
@@ -111,10 +127,20 @@ if __name__ == "__main__":
     parser.add_argument("--task", required=True, help="与答案和评分端相同的固定题号")
     parser.add_argument("--identity", type=Path, help="默认用审题目录下的 task_identity.json")
     parser.add_argument("--revision", help="题面版本，默认取题面文件摘要")
+    parser.add_argument("--pilot-directory", type=Path, help="含评分任务的本题私有收卷目录")
+    parser.add_argument("--conditions-file", type=Path, help="与 --pilot-directory 同用，提供已确定的作答条件")
     args = parser.parse_args()
+    if (args.pilot_directory is None) != (args.conditions_file is None):
+        parser.error("--pilot-directory 和 --conditions-file 必须同时提供")
     try:
         digest = validate(args.original, args.question, args.root, args.author,
                           task=args.task, revision=args.revision, identity_path=args.identity)
     except (OSError, ValueError) as exc:
         sys.exit(f"暂停制答或题面交付，核查审题记录。{exc}")
-    print(f"两份审题记录与版本一致。题面 SHA-256 {digest}")
+    if args.pilot_directory is None:
+        print(f"两份审题记录与版本一致。题面 SHA-256 {digest}")
+    else:
+        try:
+            print(pilot_prompt(args, digest))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"双审通过，但未能取得试答提示。{exc}")

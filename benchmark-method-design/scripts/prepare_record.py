@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from check_question import CHECKS, material
-from evidence_trace import local, meaningful
+from evidence_trace import ANSWER_HANDOFF, local, meaningful
 from task_identity import read_identity
 
 
@@ -25,15 +25,13 @@ def answer_record(task_id, revision, original, candidate, mode, needs, *, identi
         raise ValueError("题号、版本或小问编号缺失或重复")
     for file in (original, candidate):
         material(file)
-    plan = dict(schema="bench-handoff-v1", original=original.read_bytes().decode("utf-8-sig"),
-                ability="", difficulty_source="", mode="", materials="", retrieval="pending",
-                minimum_answer="", minimum_by_need=dict.fromkeys(needs, ""))
+    plan = dict(schema=ANSWER_HANDOFF, original=original.read_bytes().decode("utf-8-sig"),
+                ability="", difficulty_source="", mode="", materials="", retrieval="pending")
     registration = read_identity(identity or original.with_name("task_identity.json"),
                                  task_id, plan["original"])
     row = dict(task_id=task_id, task_identity=registration, revision=revision, mode=mode, cutoff="", authors=[],
                question=candidate.read_bytes().decode("utf-8-sig"), issues=[], handoff=plan,
                requirements={q: [] for q in needs},
-               openness={q: dict(access="", alternatives=[]) for q in needs},
                sources={}, evidence={}, claims={},
                review=dict(reviewer="", approved=False, evidence="", evidence_sha256="",
                            sha256="", trace_sha256=""))
