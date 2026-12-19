@@ -46,6 +46,7 @@ def make_paths(root, unknown):
                              rebuttal='核实样表仅公布了乙的实测结果')
             fx.put(root / 'up.json', upstream)
             record['upstream_sha256'] = fx.sha(root / 'up.json')
+            fx.attach_fulltext(root, record, upstream, fact)
         book = load_workbook(root / 'table.xlsx', rich_text=True)
         sheet = book[fx.TASK]
         links = record['checks'][fx.C001]['links']
@@ -105,6 +106,7 @@ def make_paths(root, unknown):
                     paths=[route(0, '甲为红', '甲', '甲为绿', '甲为红。'),
                            route(1, '乙为绿', '乙', '乙为红', '乙为绿。')])
     record['review']['boundary_check'] = '逐条核对最低回答、缺答、错配与分支对照'
+    fx.attach_split(root,record,upstream)
     return record
 
 

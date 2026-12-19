@@ -14,6 +14,8 @@ from check_release import validate, freeze_id, v4_freeze_id, check_manifest
 from evidence_trace import assess_handoff, assess_scope, digest, impact, read
 from fair_review import check_trial, coverage_plan, fairness, signals, pilot_conditions
 from judge_reliability import analyze
+from fact_review import binding
+from check_unanimous_review import make_retest
 from model_pilot import dispute_sources
 from inspect_pilot import inspect
 import pilot_api
@@ -241,12 +243,36 @@ class ReviewTests(unittest.TestCase):
                                        reason='样表甲为红，反例抄为紫色')}
         self.rejects('逐字定位')
         trial['disputes'][fx.C001]['excerpt'] = '甲为红'
+        self.rejects('一致误判')
+        trial['retests'] = {fx.C001: make_retest(
+            self.root, fx.C001, '甲与颜色', trial['submission']['sha256'], binding(self.r),
+            subject='丙样本', positive='丙样本呈橙色。', negative='丙样本呈绿色。',
+            transfer='换用一份新样本记录考查对象与颜色是否配对')}
+        self.rejects('错漏关系')
+        second = make_retest(
+            self.root, fx.C001, '乙与颜色', trial['submission']['sha256'], binding(self.r),
+            subject='丁样本', positive='丁样本记录为白色。', negative='丁样本记录为黑色。', prefix='样本丁',
+            transfer='以另一份样本的实际记录核对乙所涉及的颜色关系')
+        trial['retests'][fx.C001] = [trial['retests'][fx.C001], second]
         self.validate()
+
+    def test_fact_plan_is_required_before_release(self):
+        del self.r['checks'][fx.C001]['fact_relations']
+        self.rejects('事实关系')
+
+    def test_all_pass_controls_and_pilot_still_need_checks(self):
+        trial = self.r['judge_plan']['trials'][0]
+        facts = trial.pop('fact_checks')
+        self.rejects('fact_checks')
+        trial['fact_checks'] = facts
+        del self.pilot['trials'][0]['fact_checks']
+        self.rejects('fact_checks')
 
     def test_alternative_evidence_only_belongs_to_its_point(self):
         self.a['evidence']['E9'] = dict(excerpt='甲为赤色')
         self.a['openness']['Q0']['alternatives'] = [dict(evidence_ids=['E9'])]
         self.audit['alternatives'] = {'Q0':[dict(id=fx.C001)]}
+        self.r['split']['routes']['Q0']['alternatives']=self.a['openness']['Q0']['alternatives']
         scope = dispute_sources(self.r, self.a, fx.A)
         self.assertEqual(scope[fx.C001]['E9'], '甲为赤色')
         self.assertNotIn('E9', scope[fx.C003])
@@ -273,18 +299,24 @@ class ReviewTests(unittest.TestCase):
         path = self.root/'freeze.json'
         self.validate(write_manifest=path)
         self.assertIn('fairness_sha256', read(path))
+        self.assertIn('fulltext_review_sha256', read(path))
         self.row['basis'] = '在清单生成后改动判断理由'
         with self.assertRaisesRegex(ValueError, '冻结清单'):
             self.validate(expect_freeze=freeze_id(self.r), manifest=path, expect_manifest=fx.sha(path))
 
     def test_v5_two_vote_history_read_only(self):
         # 合成缺交接和题号登记字段的旧记录。仅在临时目录模拟已保管的清单，不签发新版。
+        for k in ('split','split_links','split_alerts'):
+            self.r.pop(k)
+        self.r['review'].pop('split_check')
         self.a.pop('handoff')
         self.a.pop('task_identity')
         fx.review_record(self.root, self.a)
         fx.put(self.root/'up.json', self.a)
         self.r['upstream_sha256'] = fx.sha(self.root/'up.json')
         self.r.pop('judge_plan')
+        self.r['checks'][fx.C001].pop('fact_relations')
+        self.r['review'].pop('fulltext_review', None)
         self.r['judges'].remove('judge3')
         self.r['ballots'].pop('judge3')
         self.r['ballot_sha256'].pop('judge3')
@@ -294,7 +326,7 @@ class ReviewTests(unittest.TestCase):
             trial['ballots'].pop('judge3')
         old = freeze_id(self.r)
         manifest = self.root/'old.json'
-        with self.assertRaisesRegex(ValueError, '任务交接'):
+        with self.assertRaisesRegex(ValueError, '历史版本'):
             self.validate(write_manifest=manifest)
         self.assertFalse(manifest.exists())
         fx.put(manifest, {}, False)
@@ -303,6 +335,7 @@ class ReviewTests(unittest.TestCase):
                 self.validate(expect_freeze=old, manifest=manifest, expect_manifest=fx.sha(manifest))
             snapshot = compare.call_args.args[0]
         self.assertNotIn('ai_judges', snapshot)
+        self.assertNotIn('fulltext_review_sha256', snapshot)
         fx.put(manifest, snapshot, False)
         trusted = fx.sha(manifest)
         self.validate(expect_freeze=old, manifest=manifest, expect_manifest=trusted)
