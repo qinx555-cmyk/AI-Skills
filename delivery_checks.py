@@ -45,7 +45,15 @@ def _sources(upstream):
             if _WEB.match(item['url'])}
 
 
-def _check_receipts(review, upstream, needed):
+def source_basis(upstream, sid):
+    """只复用同一题、同一来源、同一取证内容的既有核查。"""
+    from bench_shared.evidence_trace import canonical
+    return canonical([upstream["task_id"], upstream["question"], upstream["cutoff"], sid,
+                      upstream["sources"][sid], {k: e for k, e in upstream["evidence"].items()
+                                                 if e["source_id"] == sid}])
+
+
+def _check_receipts(review, upstream, needed, root=None):
     checks = review.get('source_checks', {})
     _require(isinstance(checks, dict) and set(checks) == set(needed),
              'source_checks 与交付链接来源不一致，应核对 ' + '、'.join(sorted(needed)))
@@ -57,6 +65,21 @@ def _check_receipts(review, upstream, needed):
         _require(isinstance(listed, list) and all(isinstance(i, str) for i in listed)
                  and len(listed) == len(ids) and set(listed) == ids,
                  sid + ' 网页复核未逐一对应实际使用的证据')
+        if 'source_basis' in check or 'reuse' in check:
+            basis = source_basis(upstream, sid)
+            _require(check.get('source_basis') == basis, sid + ' 原件或证据已变动，须重新核实')
+        if 'reuse' in check:
+            from bench_shared.review_checks import attachment
+            from bench_shared.evidence_trace import read
+            _require(root is not None, '复用缺原件目录')
+            old = read(attachment(root, check['reuse'], sid + ' 原始核查记录'))
+            prior = old.get('review', old)
+            original = prior['source_checks'][sid]
+            _require(old.get('task_id') == upstream['task_id'] and old.get('issues') == []
+                     and _note(prior.get('reviewer')) and 'reuse' not in original
+                     and original.get('source_basis') == basis and ids <= set(original['evidence_ids'])
+                     and original.get('checked') == check.get('checked') and _note(original.get('finding'))
+                     and _note(check.get('reuse_reason')), sid + ' 缺可复用的同版实查依据或本轮复核理由')
         checked = check.get('checked')
         try:
             day = date.fromisoformat(checked)
@@ -67,7 +90,7 @@ def _check_receipts(review, upstream, needed):
                  sid + ' 链接复核日期无效或早于取证日期')
 
 
-def verify_answer_delivery(upstream, body, receipt, *, portable=False):
+def verify_answer_delivery(upstream, body, receipt, *, portable=False, root=None):
     """仅核定稿中的链接，不把题干网址或未采用的候选材料当成交付出处。"""
     visible = _urls(body.replace("&amp;", "&"))
     sources = _sources(upstream)
@@ -86,7 +109,7 @@ def verify_answer_delivery(upstream, body, receipt, *, portable=False):
         sid = ev['source_id']
         if sources.get(sid) in visible:
             needed[sid].add(eid)
-    _check_receipts(receipt, upstream, needed)
+    _check_receipts(receipt, upstream, needed, root)
     return visible
 
 
@@ -210,7 +233,7 @@ def _portable_evidence(text, rid, used, sources, upstream):
                  f'{rid} H 栏须为 {sid} 标记逐一列出对应完整公开网址，不能只指向答案索引')
 
 
-def verify_rubric_delivery(record, upstream, workbook, answer_urls, *, portable=False):
+def verify_rubric_delivery(record, upstream, workbook, answer_urls, *, portable=False, root=None):
     from openpyxl import load_workbook
 
     sources = _sources(upstream)
@@ -254,4 +277,4 @@ def verify_rubric_delivery(record, upstream, workbook, answer_urls, *, portable=
                     needed[sid].update(ids)
                 elif upstream['handoff']['mode'] == 'open':
                     raise ValueError(f'{rid} {sid} 的公开网址未出现在 H 栏或配套答案索引')
-    _check_receipts(record['review'], upstream, needed)
+    _check_receipts(record['review'], upstream, needed, root)
